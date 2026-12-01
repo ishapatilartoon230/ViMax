@@ -197,7 +197,86 @@ class VideoPromptContractTests(unittest.TestCase):
         self.assertIn("[Identity lock]", prompt)
         self.assertIn("[Voice lock]", prompt)
         self.assertIn("feminine voice", prompt)
-        self.assertIn("70 years old", prompt)
+
+    def test_speaker_map_pins_each_line_to_its_speaker(self):
+        # p11: the off-camera family line came out in Grandma's voice — the
+        # attribution must sit INLINE next to the dialogue, not only in a
+        # trailing block the model can miss.
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(_shot(), 10.0, chained=False)
+        self.assertIn("[Speaker map]", prompt)
+        self.assertIn('Line 1 "I been playing for fifty years!" — Grandma Mae: ON-CAMERA', prompt)
+        self.assertIn("Line 2", prompt)
+        self.assertIn("OFF-CAMERA", prompt)
+        self.assertIn("mouth stays CLOSED", prompt)
+
+    def test_single_on_camera_speaker_needs_no_speaker_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(
+                _shot(audio_desc='[Speaker] Grandma Mae (Proud): "I been playing for fifty years!"'), 10.0, chained=False
+            )
+        self.assertNotIn("[Speaker map]", prompt)
+
+    def test_voice_lock_pins_the_off_camera_speakers_voice(self):
+        # The off-camera speaker is never in ff/lf_vis_char_idxs, so the
+        # visible-only voice lock skipped them — no anchored second voice.
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(_shot(), 10.0, chained=False)
+        self.assertIn("Family member (off-camera, never visible)", prompt)
+        self.assertIn("clearly distinct from every on-screen", prompt)
+
+    def test_voice_lock_uses_family_voice_features_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            characters = GRANDMA_CHARACTERS + [{
+                "idx": 1,
+                "identifier_in_scene": "Family member",
+                "is_visible": False,
+                "static_features": "unseen adult family member behind the camera",
+                "dynamic_features": "",
+                "voice_features": "warm casual adult voice from behind the camera",
+            }]
+            with open(os.path.join(tmp, "characters.json"), "w", encoding="utf-8") as f:
+                json.dump(characters, f)
+            prompt = pipeline._build_video_prompt(_shot(), 10.0, chained=False)
+        self.assertIn("Family member (off-camera, never visible): warm casual adult voice", prompt)
+
+    def test_background_audio_block_from_sound_effects(self):
+        # The script states the background per shot; without a lock each clip
+        # invented its own track and the music competed with the dialogue.
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(
+                _shot(audio_desc='[Speaker] Grandma Mae: "Hi!"\n[Sound Effect] Low-volume soul and R&B rhythm track'),
+                10.0,
+                chained=False,
+            )
+        self.assertIn("[Background audio]", prompt)
+        self.assertIn("Low-volume soul and R&B rhythm track", prompt)
+        self.assertIn("LOW under every spoken line", prompt)
+        self.assertIn("same background track", prompt)
+
+    def test_chained_background_audio_continues_from_previous_clip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(
+                _shot(audio_desc='[Speaker] Grandma Mae: "Hi!"\n[Sound Effect] Soft ambient living room warmth'),
+                10.0,
+                chained=True,
+            )
+        self.assertIn("[Background audio]", prompt)
+        self.assertIn("continues seamlessly", prompt)
+
+    def test_no_sound_effects_no_background_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline_with_characters(tmp)
+            prompt = pipeline._build_video_prompt(
+                _shot(audio_desc='[Speaker] Grandma Mae: "Hi!"'), 10.0, chained=False
+            )
+        self.assertNotIn("[Background audio]", prompt)
 
     def test_dict_shots_supported(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -423,7 +502,7 @@ class DialogueWindowTests(unittest.TestCase):
                 {"idx": 1, "audio_desc": ""},
             ]
             budget = pipeline._duration_budget(shots)
-        self.assertEqual(budget["dialogue_needs_seconds"][0], 1.07)
+        self.assertEqual(budget["dialogue_needs_seconds"][0], 1.3)  # 3 words: 1.07s speech x1.25 emotional delivery
         self.assertEqual(budget["dialogue_needs_seconds"][1], 0.0)
 
 

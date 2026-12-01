@@ -11,6 +11,8 @@ shown to the user with a recommendation — never silently rendered and cut.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -21,6 +23,21 @@ from typing import Any, Dict, List, Tuple
 WORDS_PER_SECOND = 2.8
 # Natural beat between consecutive lines (turn-taking).
 SECONDS_BETWEEN_LINES = 0.3
+# Emotional delivery: expressive dialogue runs SLOWER than conversational
+# cruise pace — emphasis, a breath before the line, a short reaction after.
+# The user rule: a shot's time must fit its FULL dialogue WITH the emotion,
+# so planning and the mechanical extension budget against this estimate.
+# Calibration (user-confirmed): a 3.21s line lands right at 4.0s — speech
+# x1.25 with NO flat beat and NO whole-second round-up (0.1s granularity,
+# like the script's own 2.6s/1.2s timings). Overtightening forced 29s videos
+# out of 20s scripts — the ad length is the user experience.
+EMOTION_DELIVERY_FACTOR = 1.25
+# Clip-edge tail slack: a budget sitting exactly AT the emotional estimate
+# ends the clip on the line's last syllable — natural pacing variance then
+# cuts it (video2: shots at +0.0s slack were audibly clipped even though the
+# delivered durations matched the plan exactly). A small fixed tail keeps
+# the clip edge off the speech; only boundary-tight shots grow.
+EMOTION_TAIL_SLACK = 0.3
 # A plan is still accepted when its speech estimate runs up to this multiple
 # of the shot budget — models pace lines naturally inside the clip (the
 # clip_short detector catches a real overrun after render).
@@ -57,6 +74,17 @@ def estimate_speech_seconds(lines: List[str], words_per_second: float = WORDS_PE
     return round(speech + pauses, 2)
 
 
+def emotional_delivery_seconds(lines: List[str], words_per_second: float = WORDS_PER_SECOND) -> float:
+    """Speech time scaled for emotional delivery: the slower expressive pace
+    with emphasis and natural beats folded into the margin. This is what a
+    shot must budget for its dialogue to land WITH its emotion; zero when
+    there is no dialogue."""
+    speech = estimate_speech_seconds(lines, words_per_second)
+    if speech <= 0:
+        return 0.0
+    return round(speech * EMOTION_DELIVERY_FACTOR, 1)
+
+
 def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: float = OVERAGE_TOLERANCE) -> Dict[str, Any]:
     """Fit report for one shot (dict or model with audio_desc/duration_seconds).
 
@@ -74,6 +102,7 @@ def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: 
     budget = float(duration) if isinstance(duration, (int, float)) and duration > 0 else float(default_seconds)
     lines = extract_dialogue_lines(audio_desc)
     needed = estimate_speech_seconds(lines)
+    emotional = emotional_delivery_seconds(lines)
     tolerance = max(1.0, float(overage_tolerance))
     if not lines or needed <= budget * (1.0 - REQUIRED_HEADROOM):
         status = "fits"
@@ -82,14 +111,17 @@ def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: 
     else:
         status = "over"
     recommended = None
-    if status != "fits":
-        # Round up to a whole second with headroom, minimum budget + 1.
-        recommended = max(int(budget) + 1, int(needed * (1.0 + REQUIRED_HEADROOM)) + 1)
+    if lines and budget + 1e-6 < emotional + EMOTION_TAIL_SLACK:
+        # The target fits the dialogue WITH its emotional delivery plus a
+        # tail so the clip edge never lands on the last syllable, at the
+        # script's own 0.1s granularity.
+        recommended = round(emotional + EMOTION_TAIL_SLACK, 1)
     return {
         "lines": lines,
         "line_count": len(lines),
         "words": sum(len(line.split()) for line in lines),
         "estimated_speech_seconds": needed,
+        "emotional_seconds": emotional,
         "budget_seconds": budget,
         "status": status,
         "recommended_seconds": recommended,
@@ -97,15 +129,15 @@ def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: 
 
 
 def _needs_extension(fit: Dict[str, Any]) -> bool:
-    """Speech exceeding the budget needs more time - tight or over.
+    """A shot needs more time when its dialogue WITH emotional delivery (the
+    slower expressive pace) plus the clip-edge tail does not fit the budget.
 
-    A "tight" shot whose speech estimate still fits INSIDE the budget is
-    fine (the model paces it); a tight shot whose speech overshoots the
-    budget gets extended like an over shot, wherever the clip cap allows.
+    Raw speech that fits inside the emotional budget is left alone. The
+    tolerance band survives only AT the hard clip cap, where
+    :func:`extend_over_budget_shots` accepts a tight overshoot — the video
+    model paces it (Flow-proven).
     """
-    return fit["status"] == "over" or (
-        fit["status"] == "tight" and fit["estimated_speech_seconds"] > fit["budget_seconds"]
-    )
+    return bool(fit["lines"]) and fit["budget_seconds"] + 1e-6 < fit.get("emotional_seconds", 0.0) + EMOTION_TAIL_SLACK
 
 
 def dialogue_fit_report(shots: List[Any], default_seconds: float, overage_tolerance: float = OVERAGE_TOLERANCE) -> Dict[str, Any]:
@@ -321,3 +353,54 @@ def extend_over_budget_shots(
     for item in planned:
         _set_duration_seconds(shots[item["shot"]], item["to_seconds"])
     return planned
+
+
+def extend_storyboard_files(
+    storyboard_path: str,
+    video_seconds: float,
+    max_total_seconds: float,
+    per_shot_cap: float = 60.0,
+    shots_dir: str | None = None,
+) -> List[Dict[str, Any]]:
+    """Apply the mechanical extension to a storyboard persisted on disk.
+
+    Render entry points see plans that were planned or bounced earlier: their
+    ``storyboard.json`` can still carry the script's own too-fast durations
+    (e.g. a review bounce regenerated it from the script) even though
+    extension is possible. Loads the storyboard (plain dicts), applies
+    :func:`extend_over_budget_shots`, and persists the result — the storyboard
+    file itself and, when ``shots_dir`` is given, each existing
+    ``shots/<idx>/shot_description.json`` so the decomposed artifacts stay in
+    sync with the fitted budgets. Returns the applied adjustments; ``[]`` when
+    the file is missing/unreadable or nothing needed changing.
+    """
+    try:
+        with open(storyboard_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, list):
+        return []
+    adjustments = extend_over_budget_shots(payload, float(video_seconds), float(max_total_seconds), per_shot_cap=per_shot_cap)
+    if not adjustments:
+        return []
+    try:
+        with open(storyboard_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=4)
+    except OSError:
+        return []
+    if shots_dir:
+        for item in adjustments:
+            shot_path = os.path.join(shots_dir, str(item["shot"]), "shot_description.json")
+            if not os.path.exists(shot_path):
+                continue
+            try:
+                with open(shot_path, "r", encoding="utf-8") as f:
+                    shot_payload = json.load(f)
+                if isinstance(shot_payload, dict):
+                    shot_payload["duration_seconds"] = item["to_seconds"]
+                    with open(shot_path, "w", encoding="utf-8") as f:
+                        json.dump(shot_payload, f, ensure_ascii=False, indent=4)
+            except (OSError, json.JSONDecodeError):
+                continue
+    return adjustments

@@ -4,6 +4,7 @@ import asyncio
 from typing import List, Tuple, Dict, Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from pydantic import BaseModel, Field
 from langchain.output_parsers import PydanticOutputParser
 from interfaces import Event, Scene
@@ -150,6 +151,7 @@ class GlobalInformationPlanner:
             model_provider="openai",
             api_key=api_key,
             base_url=base_url,
+            callbacks=usage_tracking_callbacks(chat_model, "global_planner"),
         )
         self.novel_skills = (novel_skills or "").strip()
 

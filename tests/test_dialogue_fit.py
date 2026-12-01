@@ -141,8 +141,9 @@ class AutoExtendDialogueFitTests(unittest.TestCase):
         self.assertEqual(len(adjustments), 1)
         self.assertEqual(adjustments[0]["shot"], 0)
         self.assertEqual(adjustments[0]["from_seconds"], 3)
-        self.assertEqual(adjustments[0]["to_seconds"], 6)
-        self.assertEqual(shots[0]["duration_seconds"], 6)
+        # 12 words ≈ 4.59s speech → ×1.25 emotional delivery + 0.3s tail = 6.0s.
+        self.assertEqual(adjustments[0]["to_seconds"], 6.0)
+        self.assertEqual(shots[0]["duration_seconds"], 6.0)
         self.assertEqual(dialogue_fit_report(shots, 3)["over_shots"], [])
 
     def test_no_extension_when_total_cap_blocks_it(self):
@@ -164,8 +165,9 @@ class AutoExtendDialogueFitTests(unittest.TestCase):
 
     def test_pipeline_adjustment_persists_to_disk(self):
         """Under the clip cap the extension still applies and persists."""
-        # Two lines (12 words ≈ 4.59s of speech) in a 3s shot: the recommended
-        # duration (6s) is below max_clip_seconds (10s), so it is renderable.
+        # Two lines (12 words ≈ 4.59s of speech) in a 3s shot: with emotional
+        # delivery that needs 6.24s, the recommended duration (7s) is below
+        # max_clip_seconds (10s), so it is renderable.
         audio = " ".join(f'[Speaker] Dadi: "{line}"' for line in self.LINES[:2])
         with tempfile.TemporaryDirectory() as tmp:
             pipeline = self._pipeline(tmp)
@@ -213,7 +215,8 @@ class AutoExtendDialogueFitTests(unittest.TestCase):
 
     def test_a_larger_clip_cap_restores_the_extension(self):
         """The refusal comes from the clip cap, not from the total cap: with a
-        15s clip cap the 31 heavy words extend to the recommended 14s again."""
+        15s clip cap the 31 heavy words (15.0s with emotional delivery)
+        extend to 15s."""
         with tempfile.TemporaryDirectory() as tmp:
             pipeline = Script2VideoPipeline(
                 chat_model=object(), image_generator=object(), video_generator=object(),
@@ -227,7 +230,7 @@ class AutoExtendDialogueFitTests(unittest.TestCase):
             (Path(tmp) / "storyboard.json").write_text(json.dumps([brief.model_dump()]), encoding="utf-8")
             adjustments = pipeline._adjust_dialogue_fit([brief], None, quiet=True)
             self.assertEqual(len(adjustments), 1)
-            self.assertEqual(brief.duration_seconds, 14.0)
+            self.assertEqual(brief.duration_seconds, 15.0)
             pipeline._validate_dialogue_fit([brief])
 
 
@@ -252,8 +255,8 @@ class RebalanceDialogueFitTests(unittest.TestCase):
         by_source = {item["source"]: item for item in adjustments}
         self.assertIn("rebalance", by_source)
         self.assertIn("donor", by_source)
-        self.assertEqual(shots[0]["duration_seconds"], 14)  # lines now fit
-        self.assertEqual(shots[1]["duration_seconds"], 6)  # funded the 4s
+        self.assertEqual(shots[0]["duration_seconds"], 15.3)  # lines + emotional delivery + tail fit
+        self.assertEqual(shots[1]["duration_seconds"], 4.7)  # funded the 5.3s
         self.assertEqual(sum(shot["duration_seconds"] for shot in shots), 20)  # total unchanged
         self.assertEqual(dialogue_fit_report(shots, 10)["over_shots"], [])
 
@@ -264,7 +267,7 @@ class RebalanceDialogueFitTests(unittest.TestCase):
         # 3s deficit falls back to extension within the cap.
         shots = [{"duration_seconds": 10, "audio_desc": self._audio()}, {"duration_seconds": 3, "audio_desc": ""}]
         adjustments = rebalance_over_budget_shots(shots, default_seconds=10, max_total_seconds=40)
-        self.assertEqual(shots[0]["duration_seconds"], 14)
+        self.assertEqual(shots[0]["duration_seconds"], 15.3)
         self.assertGreaterEqual(shots[1]["duration_seconds"], MIN_DONOR_SECONDS)
         self.assertEqual(shots[1]["duration_seconds"], 3)  # untouched by extension
         self.assertTrue(all(item.get("source") != "donor" for item in adjustments))
@@ -346,6 +349,51 @@ class RenderDialogueGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.metadata["error_type"], "dialogue_fit_exceeded")
             self.assertIn("Recommended: extend", result.content)
             factory.assert_not_called()
+
+    async def test_render_extends_persisted_storyboard_instead_of_refusing(self):
+        """Regression for the 2026-11-26 run: the persisted storyboard carried
+        the script's own too-fast duration while extension was possible, so the
+        render bounced a fixable plan back to the user three times. The gate
+        must self-heal the persisted plan instead of refusing it."""
+        from agent_runtime.session_index import SessionIndex
+        from agent_runtime.tools import ToolRuntimeContext
+        from agent_runtime.vimax_adapters import ViMaxAdapters
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            config = workspace / "configs" / "agent.local.yaml"
+            config.parent.mkdir()
+            config.write_text('render:\n  video_seconds: "3"\n', encoding="utf-8")
+            index = SessionIndex(tmp)
+            session = index.create(idea="tight dialogue")
+            script_dir = workspace / session["working_dir"] / "script2video"
+            audio = 'Grandma: "I been playing Bid Whist for fifty years!" Family: "Try it on your phone!"'
+            (script_dir / "characters.json").write_text("[]", encoding="utf-8")
+            (script_dir / "storyboard.json").write_text(
+                json.dumps([{"idx": 0, "audio_desc": audio, "duration_seconds": 2.5}]),
+                encoding="utf-8",
+            )
+            (script_dir / "camera_tree.json").write_text("[]", encoding="utf-8")
+            (script_dir / "script.txt").write_text("script", encoding="utf-8")
+            shot_dir = script_dir / "shots" / "0"
+            shot_dir.mkdir(parents=True)
+            (shot_dir / "shot_description.json").write_text(
+                json.dumps({"duration_seconds": 2.5, "audio_desc": audio}),
+                encoding="utf-8",
+            )
+            adapter = ViMaxAdapters(workspace, index)
+            runtime = ToolRuntimeContext("vimax_render_video", "vimax_render_video", progress_callback=lambda event: None)
+            with patch("agent_runtime.vimax_adapters._build_chat_model", return_value=object()), \
+                 patch("agent_runtime.vimax_adapters._build_image_generator", return_value=object()), \
+                 patch("agent_runtime.vimax_adapters._build_video_generator", return_value=object()), \
+                 patch("agent_runtime.vimax_adapters.Script2VideoPipeline", return_value=AsyncMock(return_value=str(script_dir / "final_video.mp4"))) as factory:
+                result = await adapter.vimax_render_video({}, runtime)
+            self.assertTrue(result.ok)
+            factory.assert_called_once()
+            persisted = json.loads((script_dir / "storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted[0]["duration_seconds"], 6.5)
+            shot = json.loads((shot_dir / "shot_description.json").read_text(encoding="utf-8"))
+            self.assertEqual(shot["duration_seconds"], 6.5)
 
 
 class NarrativePlanningDialogueRefusalTests(unittest.IsolatedAsyncioTestCase):
@@ -436,11 +484,12 @@ class PureExtensionTests(unittest.TestCase):
     speech exceeds its budget simply grows; the total video may get longer."""
 
     def test_tight_overshoot_shot_is_extended(self):
-        # 8 words ≈ 2.86s speech in a 2.5s shot: extended to 4s (within cap)
+        # 8 words ≈ 2.86s speech in a 2.5s shot: ×1.25 emotional delivery
+        # = 3.9s with the clip-edge tail (+0.3s)
         shots = [{"duration_seconds": 2.5, "audio_desc": 'Dadi: "I been playing Bid Whist for fifty years!"'}]
         adjustments = extend_over_budget_shots(shots, default_seconds=8, max_total_seconds=40)
         self.assertEqual(len(adjustments), 1)
-        self.assertEqual(shots[0]["duration_seconds"], 4)
+        self.assertEqual(shots[0]["duration_seconds"], 3.9)
         self.assertEqual(dialogue_fit_report(shots, 8)["over_shots"], [])
 
     def test_extension_grows_the_total_no_donor_borrowing(self):
@@ -453,10 +502,118 @@ class PureExtensionTests(unittest.TestCase):
         self.assertGreater(shots[0]["duration_seconds"], 2.5)  # the talking shot grew
 
     def test_flow_parity_tight_at_the_cap_is_accepted(self):
-        # 22 words ≈ 8.76s in a 10s shot at the 10s cap: stays as-is (model paces it)
+        # 22 words ≈ 8.76s speech (11.45s with emotional delivery) in a 10s
+        # shot AT the 10s clip cap: extension is capped back to 10s, so the
+        # shot stays as-is — the model paces it (Flow-proven).
         audio = " ".join(f'[Speaker] Dadi: "{line}"' for line in [
             "Arey waah! Bada Joker mil gaya!", "Le beta! Ab khel ke dikha!", "Ab aaya maza!", "THINK YOU CAN BEAT DADI? INSTALL NOW!"])
         shots = [{"duration_seconds": 10, "audio_desc": audio}]
-        self.assertEqual(extend_over_budget_shots(shots, 10, 40), [])
+        self.assertEqual(extend_over_budget_shots(shots, 10, 40, per_shot_cap=10), [])
         self.assertEqual(shots[0]["duration_seconds"], 10)
         self.assertEqual(dialogue_fit_report(shots, 10)["over_shots"], [])
+
+
+class PersistedPlanSelfHealTests(unittest.TestCase):
+    """The render entry points must heal the persisted plan, not just refuse.
+
+    Regression for the 2026-11-26 run: planning extended the storyboard, but a
+    review bounce regenerated storyboard.json from the script's own too-fast
+    timing; the render path then only validated and refused — three failed
+    renders with 'extend this shot to 6s' that the machine itself knew how to
+    apply. The render path and the pre-render gate now apply the same
+    mechanical extension before the hard gate.
+    """
+
+    AUDIO = 'Grandma: "I been playing Bid Whist for fifty years!" Family: "Try it on your phone!"'
+
+    def _pipeline(self, tmp):
+        return Script2VideoPipeline(
+            chat_model=object(), image_generator=object(), video_generator=object(),
+            working_dir=tmp, render_geometry={"video_seconds": 3.0, "max_total_video_seconds": 40.0},
+            review_config={"enabled": False},
+        )
+
+    def test_render_path_adjusts_then_passes_the_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline(tmp)
+            storyboard = [
+                ShotBriefDescription.model_validate(
+                    {"idx": 0, "is_last": True, "cam_idx": 0, "visual_desc": "Dadi proud", "audio_desc": self.AUDIO, "duration_seconds": 2.5}
+                )
+            ]
+            adjustments = pipeline._adjust_dialogue_fit(storyboard, None, quiet=True)
+            self.assertEqual(len(adjustments), 1)
+            self.assertEqual(adjustments[0]["to_seconds"], 6.5)
+            self.assertEqual(storyboard[0].duration_seconds, 6.5)
+            persisted = json.loads((Path(tmp) / "storyboard.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted[0]["duration_seconds"], 6.5)
+            pipeline._validate_dialogue_fit(storyboard)
+
+    def test_extend_storyboard_files_heals_persisted_plan(self):
+        from utils.dialogue_fit import extend_storyboard_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storyboard_path = Path(tmp) / "storyboard.json"
+            storyboard_path.write_text(
+                json.dumps([{"idx": 0, "audio_desc": self.AUDIO, "duration_seconds": 2.5}]),
+                encoding="utf-8",
+            )
+            shots_dir = Path(tmp) / "shots"
+            shot_file = shots_dir / "0" / "shot_description.json"
+            shot_file.parent.mkdir(parents=True)
+            shot_file.write_text(
+                json.dumps({"idx": 0, "audio_desc": self.AUDIO, "duration_seconds": 2.5}),
+                encoding="utf-8",
+            )
+            adjustments = extend_storyboard_files(
+                str(storyboard_path), video_seconds=3.0, max_total_seconds=40.0, per_shot_cap=10.0, shots_dir=str(shots_dir)
+            )
+            self.assertEqual(len(adjustments), 1)
+            self.assertEqual(adjustments[0]["to_seconds"], 6.5)
+            self.assertEqual(json.loads(storyboard_path.read_text(encoding="utf-8"))[0]["duration_seconds"], 6.5)
+            self.assertEqual(json.loads(shot_file.read_text(encoding="utf-8"))["duration_seconds"], 6.5)
+
+    def test_extend_storyboard_files_noop_when_missing_or_already_fitting(self):
+        from utils.dialogue_fit import extend_storyboard_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(extend_storyboard_files(str(Path(tmp) / "missing.json"), 3.0, 40.0), [])
+            fitting = Path(tmp) / "storyboard.json"
+            fitting.write_text(
+                json.dumps([{"idx": 0, "audio_desc": 'Dadi: "Hi!"', "duration_seconds": 6.0}]),
+                encoding="utf-8",
+            )
+            self.assertEqual(extend_storyboard_files(str(fitting), 3.0, 40.0), [])
+            self.assertEqual(json.loads(fitting.read_text(encoding="utf-8"))[0]["duration_seconds"], 6.0)  # untouched
+
+
+class EmotionalDeliveryTimingTests(unittest.TestCase):
+    """Shot time must fit full dialogue WITH its emotional delivery.
+
+    Regression for session 20261127-135803-video1: the planner copied the
+    script's tight times (a 2.14s line in a 2.3s shot, a 0.71s affirmation in
+    0.8s) — raw speech "fit", so nothing extended and the emotional delivery
+    was rushed. The budget must now cover speech x1.25 plus a 0.5s reaction
+    beat; the script's stated time is the floor, never the ceiling.
+    """
+
+    def test_emotion_crammed_shot_gets_bigger(self):
+        shot = {"duration_seconds": 2.3, "audio_desc": '[Speaker] Grandma (Surprised, intrigued): "अरे रुको… इसमें डाउनटाउन भी है?"'}
+        report = dialogue_fit_report([shot], 8.0)
+        fit = report["per_shot"][0]
+        self.assertEqual(fit["status"], "tight")  # raw speech nearly fits...
+        self.assertLess(fit["budget_seconds"], fit["emotional_seconds"])  # ...the emotion does not
+        self.assertIn(0, report["extension_shots"])
+        adjustments = extend_over_budget_shots([shot], 8.0, 40.0)
+        self.assertEqual(adjustments[0]["to_seconds"], 3.0)
+        self.assertEqual(shot["duration_seconds"], 3.0)
+
+    def test_short_affirmation_gets_a_beat(self):
+        shot = {"duration_seconds": 0.8, "audio_desc": '[Speaker] Family (Off-Camera) (Cheerful, affirming): "जी हाँ!"'}
+        adjustments = extend_over_budget_shots([shot], 8.0, 40.0)
+        self.assertEqual(adjustments[0]["to_seconds"], 1.2)
+
+    def test_shot_that_fits_emotionally_is_untouched(self):
+        shot = {"duration_seconds": 2.5, "audio_desc": '[Speaker] Grandma (Playful, triumphant): "ले, ये ले पार्टनर!"'}
+        self.assertEqual(extend_over_budget_shots([shot], 8.0, 40.0), [])
+        self.assertEqual(shot["duration_seconds"], 2.5)

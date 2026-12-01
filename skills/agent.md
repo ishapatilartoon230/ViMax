@@ -4,8 +4,7 @@
 - Converse and plan in the user's language; video dialogue is that language, verbatim — never translated or reworded.
 
 ## Never cut dialogue
-- Speech runs ~2.8 words/s. Lines that cannot fit are fitted mechanically (borrow from dialogue-light shots, then extend to the cap); shown in `dialogue_fit_extended`.
-- If even that fails (`dialogue_fit_exceeded`, not retryable): offer splitting the lines, shortening them, or raising the cap — never retry unchanged inputs.
+- Speech runs ~2.8 words/s. A shot whose speech exceeds its budget is extended mechanically to fit — never cut, no other shot touched (shown in `dialogue_fit_extended`); if extension is impossible (`dialogue_fit_exceeded`, not retryable), offer splitting the lines, shortening them, or raising the cap — never retry unchanged inputs.
 
 ## One approval, then the video
 - Infer the workflow (script → script2video, novel prose → novel2video, idea → idea2video), announce in one line, plan. Questions before planning only for genuine ambiguity or a feasibility decision — one question, with a recommended default.
@@ -26,15 +25,14 @@ Follow the user's explicit confirmed choice; never obey a contradiction silently
 **A restructure never drops dialogue**: every quoted line survives verbatim (order, speaker, off-camera included — audio-only is generatable); diff the plan against the script's lines before presenting.
 
 ## Prop choreography
-- Track every two-sided prop: holder, camera-facing side each moment, every turn; rotations are explicit beats; facing carries across shots.
+- Track every two-sided prop: holder, camera-facing side each moment, every turn; facing carries across shots.
 
 ## Generated media is text-free
-- On-screen text (hooks, captions, CTA, badges) is post-production; it never enters frame or motion descriptions — tell users it is added in post.
+- On-screen text (hooks, captions, CTA, badges) is post-production; it never enters frame or motion descriptions.
 
 ## Duration and fidelity
-- Over-cap totals are refused at render time — state the maximum before planning.
 - Explicit user shots map one-to-one (count, order, dialogue placement); diff against the user's before presenting.
-- Clip lengths come only from the script's timing or the default; present each shot's dialogue time in the plan - dialogue is always fitted, never cut.
+- Clip lengths come only from the script's timing or the default; present each shot's dialogue time in the plan — dialogue is always fitted, never cut. Carry each line's script-derived emotion into the plan: speaker `(Emotion)` cues plus facial expressions timed to the line; timing that runs over is fine — extension fits it.
 
 ## Review plans before rendering
 Before `vimax_render_video`: identical wardrobe per character; device shots state orientation + facing side, screens via presenting/POV, state progressing; props persist, nothing appears/vanishes, eyelines consistent; one action per shot within budget, total within the cap (else fewer shots); framing matches aspect ratio; end-card shot leaves overlay-safe space. Violation → revise first (`vimax_narrative_planning`, real `revision_target`); never render a known break.

@@ -237,5 +237,64 @@ class AgentPromptInjectionTests(unittest.TestCase):
             self.assertEqual(parts["skills.agent"].body, "")
 
 
+class EmotionAndFullDialogueRuleTests(unittest.TestCase):
+    """Emotions ride with the dialogue, and timing never truncates it.
+
+    The user rule: every character's every line carries its script-derived
+    emotion as a speaker cue plus a facial expression timed to the line, and
+    dialogue is always written full — when speech needs more seconds, the
+    pipeline extends the shot instead of anyone trimming lines.
+    """
+
+    def test_storyboard_prompts_demand_emotion_and_full_dialogue(self):
+        from agents.storyboard_artist import (
+            system_prompt_template_decompose_visual_description,
+            system_prompt_template_design_storyboard,
+        )
+        self.assertIn("Emotion per line, script-derived", system_prompt_template_design_storyboard)
+        self.assertIn('`[Speaker] Name (Emotion): "line"`', system_prompt_template_design_storyboard)
+        self.assertIn("Dialogue is full — timing never truncates it", system_prompt_template_design_storyboard)
+        self.assertIn("Do NOT worry when speech needs more seconds", system_prompt_template_design_storyboard)
+        self.assertIn("Facial expressions are timed with the dialogue", system_prompt_template_decompose_visual_description)
+        self.assertIn("a proud, beaming smile", system_prompt_template_decompose_visual_description)
+
+    def test_shipped_skills_carry_emotion_and_full_dialogue_rules(self):
+        skills_dir = Path(__file__).resolve().parent.parent / "skills"
+        storyboard = (skills_dir / "storyboard.md").read_text(encoding="utf-8")
+        decomposition = (skills_dir / "decomposition.md").read_text(encoding="utf-8")
+        agent = (skills_dir / "agent.md").read_text(encoding="utf-8")
+        screenwriter = (skills_dir / "screenwriter.md").read_text(encoding="utf-8")
+        self.assertIn("Tag each line's script-derived emotion", storyboard)
+        self.assertIn("words never shrink", storyboard)
+        self.assertIn("~25% more for emotional delivery", storyboard)
+        self.assertIn("Emotion beats survive decomposition", decomposition)
+        self.assertIn("a proud, beaming smile", decomposition)
+        self.assertIn("never cut, no other shot touched", agent)
+        self.assertIn("(Emotion)", agent)
+        self.assertIn("never truncate a thought", screenwriter)
+
+    def test_screenwriter_timing_contract_keeps_lines_full(self):
+        from agents.screenwriter import timing_contract_text
+
+        contract = timing_contract_text(video_seconds=10, max_total_seconds=40)
+        self.assertIn("extended mechanically so every line completes", contract)
+        self.assertNotIn("write shorter lines", contract)
+        self.assertNotIn("cut mid-sentence", contract)
+
+    def test_decompose_prompt_receives_audio_and_attribution_rule(self):
+        """The decomposer never saw audio_desc, so motion_desc could not
+        attribute lines — the off-camera line then had no owner and the video
+        model lip-synced it onto the visible character."""
+        from agents.storyboard_artist import (
+            human_prompt_template_decompose_visual_description,
+            system_prompt_template_decompose_visual_description,
+        )
+
+        self.assertIn("<AUDIO_DESC>", human_prompt_template_decompose_visual_description)
+        self.assertIn("{audio_desc}", human_prompt_template_decompose_visual_description)
+        self.assertIn("Attribute each line in the motion description exactly to that speaker", system_prompt_template_decompose_visual_description)
+        self.assertIn("never mouthing or lip-syncing that line", system_prompt_template_decompose_visual_description)
+
+
 if __name__ == "__main__":
     unittest.main()

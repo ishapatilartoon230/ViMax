@@ -5,7 +5,10 @@ LLM rewrite is lossy, so fidelity is verified mechanically, never by asking
 another LLM whether it "looks fine":
 
 - every quoted dialogue line in the user's script must appear verbatim
-  (whitespace/punctuation-insensitive) in some shot's dialogue fields;
+  (whitespace/punctuation-insensitive) in some shot's dialogue fields, and
+  QUOTED in that shot's audio_desc — the timing gates parse quoted lines
+  only, so a quote-stripped plan fails fidelity (the observed failure: the
+  plan "passed" every gate with dialogue its gates could not see);
 - when the script marks explicit shots/scenes (SHOT 1, SCENE 2, …), the plan
   must contain exactly that many shots.
 
@@ -63,6 +66,16 @@ def missing_dialogue_lines(source_text: str, target_text: str) -> List[str]:
     return missing
 
 
+def _plan_audio_text(shots: List[Any]) -> str:
+    parts: List[str] = []
+    for shot in shots:
+        if isinstance(shot, dict):
+            parts.append(str(shot.get("audio_desc", "") or ""))
+        else:
+            parts.append(str(getattr(shot, "audio_desc", "") or ""))
+    return "\n".join(parts)
+
+
 def script_fidelity_report(script: str, shots: List[Any]) -> Dict[str, Any]:
     script_lines = extract_quoted_lines(script)
     plan_blob = _plan_dialogue_text(shots)
@@ -74,15 +87,30 @@ def script_fidelity_report(script: str, shots: List[Any]) -> Dict[str, Any]:
         normalized = normalize_line(line)
         if normalized and normalized not in plan_normalized and normalized not in plan_blob_normalized:
             missing.append(line)
+    # Quotes are the contract: the mechanical timing gates count quoted lines
+    # in audio_desc only. A plan that keeps the text but strips the quotes
+    # makes its dialogue invisible to every timing gate — it renders crammed
+    # into the script's own seconds and gets cut mid-line (observed failure).
+    audio_blob = _plan_audio_text(shots)
+    audio_quoted_normalized = {normalize_line(line) for line in extract_quoted_lines(audio_blob)}
+    missing_normalized = {normalize_line(line) for line in missing}
+    unquoted: List[str] = []
+    for line in script_lines:
+        normalized = normalize_line(line)
+        if not normalized or normalized in missing_normalized:
+            continue
+        if normalized not in audio_quoted_normalized:
+            unquoted.append(line)
     expected = expected_shot_count(script)
     shot_count_ok = expected is None or expected == len(shots)
     return {
         "script_dialogue_lines": len(script_lines),
         "missing_dialogue": missing,
+        "unquoted_dialogue": unquoted,
         "expected_shots": expected,
         "actual_shots": len(shots),
         "shot_count_ok": shot_count_ok,
-        "all_present": not missing and shot_count_ok,
+        "all_present": not missing and not unquoted and shot_count_ok,
     }
 
 
@@ -95,6 +123,14 @@ def script_fidelity_error_message(report: Dict[str, Any]) -> str | None:
         parts.append(
             "The plan lost dialogue lines that exist in the user's script — they must appear verbatim: "
             f"{quoted}. Rebuild the affected shots keeping the user's exact wording."
+        )
+    if report.get("unquoted_dialogue"):
+        quoted = " | ".join(f'"{line}"' for line in report["unquoted_dialogue"])
+        parts.append(
+            "The plan stripped the quotation marks from dialogue in audio_desc — the mechanical timing gates "
+            "parse quoted lines only, so unquoted dialogue is invisible to them and would be rendered crammed "
+            "into the shot's seconds and cut. Re-quote these lines exactly inside the matching shot's audio_desc: "
+            f"{quoted}."
         )
     if not report["shot_count_ok"]:
         parts.append(

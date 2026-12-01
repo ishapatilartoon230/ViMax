@@ -19,6 +19,7 @@ import aiohttp
 
 from interfaces.video_output import VideoOutput
 from utils.rate_limiter import RateLimiter
+from utils.usage import record_video_generation
 
 _SUPPORTED_MIME_BY_SUFFIX = {
     ".png": "image/png",
@@ -165,6 +166,11 @@ class VideoGeneratorOmniGoogleAPI:
         if video_part is None:
             status = interaction.get("status", "unknown")
             raise RuntimeError(f"Video generation returned no video output (status: {status}): {str(interaction)[:500]}")
+
+        try:
+            record_video_generation(self.model, duration, purpose="video_gen")
+        except Exception:  # noqa: BLE001 - usage logging must never break generation
+            logging.debug("credit usage recording failed", exc_info=True)
 
         if video_part.get("data"):
             return VideoOutput(fmt="bytes", ext="mp4", data=base64.b64decode(video_part["data"]))

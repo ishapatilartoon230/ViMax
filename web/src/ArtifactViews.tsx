@@ -473,7 +473,7 @@ function visualArtifactLabel(artifact: Artifact): string {
     .replace(/\b\w/g, (character) => character.toUpperCase());
   if (portrait) return `${portrait[1]} · ${base}`;
   const context = [];
-  if (scene !== undefined) context.push(`Scene ${Number(scene) + 1}`);
-  if (shot !== undefined) context.push(`Shot ${Number(shot) + 1}`);
+  if (scene !== undefined) context.push(`Scene ${scene}`);
+  if (shot !== undefined) context.push(`Shot ${shot}`);
   return context.length > 0 ? `${context.join(' · ')} · ${base}` : base;
 }

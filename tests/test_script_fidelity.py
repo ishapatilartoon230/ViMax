@@ -1,9 +1,12 @@
+import asyncio
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from interfaces.shot_description import ShotBriefDescription, ShotDescription
 from pipelines.script2video_pipeline import Script2VideoPipeline
 from utils.script_fidelity import (
     expected_shot_count,
@@ -82,6 +85,145 @@ class MissingDialogueLinesTests(unittest.TestCase):
         kept = 'Grandma says "I been playing Bid Whist for fifty years!" and nothing else'
         self.assertEqual(missing_dialogue_lines(source, kept), ["Try it on your phone!"])
         self.assertEqual(missing_dialogue_lines(source, source), [])
+
+
+class UnquotedDialogueGuardTests(unittest.TestCase):
+    """Quotes are the contract: the timing gates parse quoted lines only.
+
+    Regression for the 2026-11-26 p8/p10 runs — the plan stripped the quotes
+    from audio_desc, the dialogue-fit estimator counted 0 words, every gate
+    passed, and dialogue crammed into 2.5s shots rendered cut. A plan whose
+    dialogue lost its quotes must fail fidelity with a re-quote instruction.
+    """
+
+    def test_quote_stripped_plan_fails_with_requote_instruction(self):
+        shots = [
+            {"audio_desc": 'Grandma Mae (Proud): I been playing Bid Whist for fifty years! Family: Try it on your phone!'},
+            {"audio_desc": 'Audio: Ooooh! I got the Big Joker!'},
+        ]
+        report = script_fidelity_report(ENGLISH_SCRIPT, shots)
+        self.assertFalse(report["all_present"])
+        self.assertEqual(report["missing_dialogue"], [])  # the text is all present...
+        self.assertEqual(len(report["unquoted_dialogue"]), 3)
+        message = script_fidelity_error_message(report)
+        self.assertIn("quotation marks", message)
+        self.assertIn("audio_desc", message)
+        self.assertIn("Try it on your phone!", message)
+
+    def test_quoted_in_visual_desc_only_still_flagged(self):
+        # The timing estimator reads audio_desc only — dialogue quoted
+        # elsewhere is still invisible to it and must be flagged.
+        shots = [
+            {
+                "audio_desc": "Grandma speaks proudly about fifty years of play.",
+                "visual_desc": 'Grandma says: "I been playing Bid Whist for fifty years!"',
+            },
+        ]
+        report = script_fidelity_report(ENGLISH_SCRIPT, shots)
+        self.assertFalse(report["all_present"])
+        self.assertIn("I been playing Bid Whist for fifty years!", report["unquoted_dialogue"])
+
+    def test_quoted_in_audio_desc_passes(self):
+        shots = [
+            {"audio_desc": 'Grandma: "I been playing Bid Whist for fifty years!" Family: "Try it on your phone!"'},
+            {"audio_desc": 'Grandma: "Ooooh! I got the Big Joker!"'},
+        ]
+        report = script_fidelity_report(ENGLISH_SCRIPT, shots)
+        self.assertTrue(report["all_present"], report)
+        self.assertEqual(report["unquoted_dialogue"], [])
+
+
+class StaleShotDescriptionTests(unittest.IsolatedAsyncioTestCase):
+    """A saved shot description is only reused when its brief still matches.
+
+    Regression for the 2026-11-26 runs: the storyboard changed (script edit,
+    review bounce, dialogue-fit extension) but shots/*/shot_description.json
+    kept the old plan's duration (5.0s vs storyboard 3.5s) — the render then
+    generated the clip from the stale timing.
+    """
+
+    def _pipeline(self, tmp):
+        return Script2VideoPipeline(
+            chat_model=object(), image_generator=object(), video_generator=object(),
+            working_dir=tmp, render_geometry={"video_seconds": 3.0, "max_total_video_seconds": 40.0},
+            review_config={"enabled": False},
+        )
+
+    def _brief(self, **overrides):
+        payload = {"idx": 0, "is_last": True, "cam_idx": 0, "visual_desc": "Dadi proud", "audio_desc": 'Grandma: "Hi!"', "duration_seconds": 3.0}
+        payload.update(overrides)
+        return ShotBriefDescription.model_validate(payload)
+
+    def _write_description(self, tmp, **overrides):
+        payload = {
+            "idx": 0, "is_last": True, "cam_idx": 0,
+            "visual_desc": "Dadi proud", "audio_desc": 'Grandma: "Hi!"', "duration_seconds": 3.0,
+            "variation_type": "small", "variation_reason": "expression only",
+            "ff_desc": "f", "ff_vis_char_idxs": [], "lf_desc": "l", "lf_vis_char_idxs": [],
+            "motion_desc": "m",
+        }
+        payload.update(overrides)
+        path = Path(tmp) / "shots" / "0" / "shot_description.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    async def test_matching_description_is_reused_without_llm_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline(tmp)
+            pipeline.shot_desc_events[0] = asyncio.Event()
+            pipeline.storyboard_artist.decompose_visual_description = AsyncMock()
+            self._write_description(tmp)
+            shot = await pipeline.decompose_visual_description_for_single_shot_brief_description(
+                self._brief(), [], quiet=True
+            )
+            pipeline.storyboard_artist.decompose_visual_description.assert_not_called()
+            self.assertEqual(shot.duration_seconds, 3.0)
+
+    async def test_stale_duration_is_redecomposed_and_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline(tmp)
+            pipeline.shot_desc_events[0] = asyncio.Event()
+            path = Path(tmp) / "shots" / "0" / "shot_description.json"
+            self._write_description(tmp, duration_seconds=5.0)
+            pipeline.storyboard_artist.decompose_visual_description = AsyncMock(
+                return_value=ShotDescription.model_validate(
+                    {
+                        "idx": 0, "is_last": True, "cam_idx": 0, "visual_desc": "Dadi proud",
+                        "audio_desc": 'Grandma: "Hi!"', "duration_seconds": 6.0,
+                        "variation_type": "small", "variation_reason": "expression only",
+                        "ff_desc": "f", "ff_vis_char_idxs": [], "lf_desc": "l", "lf_vis_char_idxs": [],
+                        "motion_desc": "m",
+                    }
+                )
+            )
+            shot = await pipeline.decompose_visual_description_for_single_shot_brief_description(
+                self._brief(), [], quiet=True
+            )
+            pipeline.storyboard_artist.decompose_visual_description.assert_awaited_once()
+            self.assertEqual(shot.duration_seconds, 6.0)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["duration_seconds"], 6.0)
+
+    async def test_stale_audio_is_redecomposed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = self._pipeline(tmp)
+            pipeline.shot_desc_events[0] = asyncio.Event()
+            self._write_description(tmp, audio_desc="old dialogue")
+            pipeline.storyboard_artist.decompose_visual_description = AsyncMock(
+                return_value=ShotDescription.model_validate(
+                    {
+                        "idx": 0, "is_last": True, "cam_idx": 0, "visual_desc": "Dadi proud",
+                        "audio_desc": 'Grandma: "Hi!"', "duration_seconds": 3.0,
+                        "variation_type": "small", "variation_reason": "expression only",
+                        "ff_desc": "f", "ff_vis_char_idxs": [], "lf_desc": "l", "lf_vis_char_idxs": [],
+                        "motion_desc": "m",
+                    }
+                )
+            )
+            shot = await pipeline.decompose_visual_description_for_single_shot_brief_description(
+                self._brief(), [], quiet=True
+            )
+            pipeline.storyboard_artist.decompose_visual_description.assert_awaited_once()
+            self.assertEqual(shot.audio_desc, 'Grandma: "Hi!"')
 
 
 class ScriptIntakeTests(unittest.IsolatedAsyncioTestCase):

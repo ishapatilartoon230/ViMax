@@ -105,8 +105,8 @@ export function friendlyArtifactTitle(artifact: Artifact): string {
   const sceneMatch = artifact.path.match(/(?:^|\/)scene_(\d+)(?:\/|$)/i);
   const shotMatch = artifact.path.match(/(?:^|\/)shots\/(\d+)(?:\/|$)/i);
   const context = [];
-  if (sceneMatch) context.push(`Scene ${Number(sceneMatch[1]) + 1}`);
-  if (shotMatch) context.push(`Shot ${Number(shotMatch[1]) + 1}`);
+  if (sceneMatch) context.push(`Scene ${sceneMatch[1]}`);
+  if (shotMatch) context.push(`Shot ${shotMatch[1]}`);
   return context.length ? `${context.join(' · ')} · ${baseTitle}` : baseTitle;
 }
 
@@ -117,19 +117,19 @@ export function structuredRecordTitle(value: JsonValue, index: number, artifact:
       if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     }
     const explicitIndex = value.idx;
-    if (typeof explicitIndex === 'number') return `${recordNoun(artifact)} ${explicitIndex + 1}`;
+    if (typeof explicitIndex === 'number') return `${recordNoun(artifact)} ${explicitIndex}`;
   }
-  return `${recordNoun(artifact)} ${index + 1}`;
+  return `${recordNoun(artifact)} ${index}`;
 }
 
-export function formatStructuredValue(value: JsonValue, key = ''): string {
+export function formatStructuredValue(value: JsonValue, _key = ''): string {
   if (value === null) return 'Not specified';
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'number') return isIndexKey(key) ? String(value + 1) : String(value);
+  if (typeof value === 'number') return String(value);
   if (typeof value === 'string') return value.trim() || 'Not specified';
   if (Array.isArray(value) && value.every(isJsonPrimitive)) {
     if (value.length === 0) return 'None';
-    return value.map((item) => typeof item === 'number' && isIndexListKey(key) ? item + 1 : formatStructuredValue(item)).join(', ');
+    return value.map((item) => formatStructuredValue(item)).join(', ');
   }
   return '';
 }
@@ -212,14 +212,6 @@ function recordNoun(artifact: Artifact): string {
   if (name === 'characters.json') return 'Character';
   if (name === 'script.json') return 'Scene';
   return 'Item';
-}
-
-function isIndexKey(key: string): boolean {
-  return key === 'idx' || key.endsWith('_idx') || key.endsWith('_index');
-}
-
-function isIndexListKey(key: string): boolean {
-  return key.endsWith('_idxs') || key.endsWith('_indices');
 }
 
 function checkpointStatus(count: number, expected: number): ReadinessStatus {

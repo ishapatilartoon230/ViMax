@@ -2,24 +2,23 @@
 
 ## Prop facing and rotation
 - Every prop with distinct sides (phone, tablet, book, laptop, card, mirror) has a facing: state which side faces the camera at each shot's start; a shot's end-facing is the next shot's start-facing.
-- Face content is seen only via a presenting gesture or a **POV insert** (the face fills the frame). Never angle a prop toward the camera during private use — add a POV insert or presenting beat instead.
-- **Prefer a cut or POV insert over a mid-shot rotation** — it is the hardest thing a video model does.
-- **Rotation is never planned** — even when a script demands a device turn, flag it to the user as a feasibility note instead. A held device keeps its orientation every shot.
+- Face content is seen only via a presenting gesture or a **POV insert** (the face fills the frame); never angle a prop toward the camera during private use.
+- **Rotation is never planned** — even when a script demands a device turn, flag it to the user as a feasibility note; prefer a cut or POV insert (a mid-shot turn is the hardest thing a video model does). A held device keeps its orientation every shot.
 
 ## No baked-in text, ever
-- Generated frames and clips contain **no text** — no captions, headlines, labels, CTA buttons, logos, watermarks — even when the script asks for them. On-screen text is a post-production overlay; if the script lists it, keep it out of `visual_desc` and frame descriptions entirely.
+- Generated frames and clips contain **no text** — no captions, headlines, CTA buttons, logos, watermarks — even when the script asks; text is a post-production overlay, kept out of `visual_desc` and frame descriptions entirely.
 - A device/app/game screen shot fills `screen_guidance`: minimal generic content, no readable UI text — the real screen is inserted in post. Never invent detailed app/game mechanics.
 
 ## Preserve the user's shot structure exactly
 - When the script explicitly lists shots/beats, produce exactly one storyboard shot per user beat — same order, same dialogue placement. Adding, dropping, merging, or reordering shots is a planning failure, even when the result "flows better".
 - **Keep the user's words**: when the script is shootable, build `visual_desc` from their sentences verbatim — add only technical fields, never paraphrase.
 - Only scenes/timings given? Derive shots: one action per shot, counts that fit the total.
-- **Every dialogue line survives — off-camera speakers included.** A character heard but never seen keeps their lines in the matching shot's `audio_desc` exactly as written; off-camera dialogue is audio and fully generatable.
+- **Every dialogue line survives — off-camera speakers included.** A heard-but-never-seen character keeps their lines in that shot's `audio_desc` verbatim. **Dialogue stays double-quoted in `audio_desc`** — the timing gates parse quoted lines only; unquoted dialogue is invisible to them. Tag each line's script-derived emotion — `[Speaker] Name (Emotion): "line"` — and state the matching expression in `visual_desc`.
 
-## Timing is honest
-- Copy per-shot durations from the script into `duration_seconds`; null when unstated (default applies). Totals are the sum; stay within the cap; never invent durations.
-- **No shot longer than the model's maximum clip length** (default 10s): one generation call cannot return more, so a bigger budget silently cuts the tail mid-line. Split the beat into two shots at a natural pause.
-- Keep the shot count within the total cap (max_seconds ÷ per_shot_seconds); if the material wants more, merge beats into fewer shots.
+## Timing fits dialogue + emotion; words never shrink
+- Start from the script's durations; grow a shot only as much as its dialogue needs: speech ~2.8 words/s, ~25% more for emotional delivery (beats included), 0.1s granularity. Never pad every shot — the ad's stated total is the user experience.
+- Never drop, shorten, merge, or split a line to fit a duration — the pipeline also extends shots mechanically (single-clip cap still applies).
+- Keep the shot count within the total cap; merge beats when it wants more.
 
 ## Design from the fact sheet
 - Restate internally before listing shots: characters, wardrobe, setting, light, props (orientation, screen content), budgets — every shot consistent with all, one action per shot.

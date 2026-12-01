@@ -2,6 +2,7 @@ import logging
 from langchain_core.output_parsers import PydanticOutputParser
 from utils.robust_json_parser import TrailingCommaTolerantPydanticOutputParser as PydanticOutputParser
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from pydantic import BaseModel, Field
 from tenacity import retry, stop_after_attempt
 
@@ -84,6 +85,7 @@ class ScriptEnhancer:
             model_provider=model_provider,
             base_url=base_url,
             api_key=api_key,
+            callbacks=usage_tracking_callbacks(chat_model, "script_enhancer"),
         )
         self.enhancement_skills = (enhancement_skills or "").strip()
 

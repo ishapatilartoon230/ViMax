@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
 
+from utils.usage import record_openai_completion
+
 from .config import llm_api_key, llm_base_url, llm_model
 from .models import ToolCall
 
@@ -147,7 +149,12 @@ class OpenAICompatibleLLM:
             kwargs["tools"] = tools
         if tool_choice:
             kwargs["tool_choice"] = tool_choice
-        return await self.client.chat.completions.create(**kwargs)
+        response = await self.client.chat.completions.create(**kwargs)
+        try:
+            record_openai_completion(self.model, response, purpose="agent_chat")
+        except Exception:  # noqa: BLE001 - usage logging must never break the call
+            logging.debug("credit usage recording failed", exc_info=True)
+        return response
 
 
 def _assistant_message_from_response(response: Any) -> AssistantMessage:

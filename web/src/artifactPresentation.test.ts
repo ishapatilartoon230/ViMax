@@ -1,5 +1,5 @@
 import {describe, expect, it} from 'vitest';
-import {activeRenderCheckpoint, deriveStoryboardReadiness, extractStoryboardPreviews, formatStructuredValue, friendlyArtifactTitle, friendlyFieldLabel, isArtifactPathField, isJsonArtifact, relatedVisualArtifacts} from './artifactPresentation';
+import {activeRenderCheckpoint, deriveStoryboardReadiness, extractStoryboardPreviews, formatStructuredValue, friendlyArtifactTitle, friendlyFieldLabel, isArtifactPathField, isJsonArtifact, relatedVisualArtifacts, structuredRecordTitle} from './artifactPresentation';
 import type {Artifact} from './types';
 
 const artifact: Artifact = {
@@ -21,14 +21,23 @@ describe('artifact presentation', () => {
   });
 
   it('creates readable artifact and field labels', () => {
-    expect(friendlyArtifactTitle(artifact)).toBe('Scene 1 · Storyboard');
+    expect(friendlyArtifactTitle(artifact)).toBe('Scene 0 · Storyboard');
     expect(friendlyFieldLabel('motion_desc')).toBe('Motion');
     expect(friendlyFieldLabel('custom_camera_note')).toBe('Custom Camera Note');
   });
 
+  it('shows backend-native numbering in artifact titles and records', () => {
+    // Shots/scenes are 0-based everywhere in the backend (folder shots/0, idx: 0) —
+    // the frontend mirrors that numbering instead of silently adding 1.
+    const shotFile = makeArtifact('script2video/shots/0/shot_description.json');
+    expect(friendlyArtifactTitle(shotFile)).toBe('Shot 0 · Shot description');
+    expect(structuredRecordTitle({idx: 0, visual_desc: 'x'}, 0, makeArtifact('script2video/storyboard.json'))).toBe('Shot 0');
+    expect(structuredRecordTitle({idx: 3}, 3, makeArtifact('script2video/storyboard.json'))).toBe('Shot 3');
+  });
+
   it('presents indexes and booleans for non-technical readers', () => {
-    expect(formatStructuredValue(0, 'cam_idx')).toBe('1');
-    expect(formatStructuredValue([0, 2], 'ff_vis_char_idxs')).toBe('1, 3');
+    expect(formatStructuredValue(0, 'cam_idx')).toBe('0');
+    expect(formatStructuredValue([0, 2], 'ff_vis_char_idxs')).toBe('0, 2');
     expect(formatStructuredValue(false, 'is_last')).toBe('No');
   });
 

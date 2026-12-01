@@ -8,6 +8,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.exceptions import OutputParserException
 from utils.robust_json_parser import TrailingCommaTolerantPydanticOutputParser as PydanticOutputParser, strip_trailing_commas
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from utils.image import image_path_to_b64
 
 
@@ -84,6 +85,7 @@ class BestImageSelector:
                 model_provider="openai",
                 base_url=base_url,
                 api_key=api_key,
+                callbacks=usage_tracking_callbacks(chat_model, "image_selection_vlm"),
             )
         else:
             self.chat_model = chat_model

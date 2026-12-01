@@ -13,6 +13,7 @@ from tools.image_orientation import ensure_not_portrait, landscape_guard_request
 from tools.image_response import image_from_response_part
 from utils.retry import after_func
 from utils.rate_limiter import RateLimiter
+from utils.usage import record_genai_image
 
 
 class ImageGeneratorNanobananaGoogleAPI:
@@ -85,6 +86,11 @@ class ImageGeneratorNanobananaGoogleAPI:
         if image is None:
             logging.error(f"No image generated. The response text is: {text}")
             raise ValueError("No image generated")
+
+        try:
+            record_genai_image(self.model, response, images=1, purpose="image_gen")
+        except Exception:  # noqa: BLE001 - usage logging must never break generation
+            logging.debug("credit usage recording failed", exc_info=True)
 
         if landscape_guard_requested(
             size=kwargs.get("size"),

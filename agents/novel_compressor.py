@@ -4,6 +4,7 @@ import asyncio
 from typing import List, Tuple
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 
 
@@ -92,6 +93,7 @@ class NovelCompressor:
             api_key=api_key,
             base_url=base_url,
             model_provider="openai",
+            callbacks=usage_tracking_callbacks(chat_model, "novel_compressor"),
         )
         self.novel_skills = (novel_skills or "").strip()
 

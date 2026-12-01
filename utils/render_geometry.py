@@ -108,6 +108,16 @@ def resolve_render_geometry(workspace_root: Union[str, Path, None] = None) -> Di
         geometry["chain_frames"] = env_chain in _TRUTHY
     else:
         geometry["chain_frames"] = _as_bool(section.get("chain_frames", True))
+    # chain_grade_reset (default true): before a clip's end frame is handed to
+    # the next clip, restore the small amount of saturation/brightness the clip
+    # lost re-rendering those pixels (measured 2-9% per clip, compounding to
+    # ~40% over a 10-shot chain). The real end frame is kept untouched for
+    # diagnostics; the corrected copy (chain_frame.png) is the hand-off.
+    env_reset = os.environ.get("VIMAX_CHAIN_GRADE_RESET", "").strip().lower()
+    if env_reset:
+        geometry["chain_grade_reset"] = env_reset in _TRUTHY
+    else:
+        geometry["chain_grade_reset"] = _as_bool(section.get("chain_grade_reset", True))
     geometry["video_seconds"] = clamp_video_seconds(geometry.get("video_seconds"))
     geometry["max_total_video_seconds"] = clamp_max_total_video_seconds(geometry.get("max_total_video_seconds"))
     geometry["max_clip_seconds"] = clamp_max_clip_seconds(geometry.get("max_clip_seconds"))
@@ -187,6 +197,7 @@ def normalize_render_geometry(
                 resolved[key] = geometry[key]
     resolved["allow_portrait"] = bool(resolved["allow_portrait"])
     resolved["chain_frames"] = bool(resolved.get("chain_frames", True))
+    resolved["chain_grade_reset"] = bool(resolved.get("chain_grade_reset", True))
     resolved["video_seconds"] = clamp_video_seconds(resolved.get("video_seconds"))
     resolved["max_total_video_seconds"] = clamp_max_total_video_seconds(resolved.get("max_total_video_seconds"))
     resolved["max_clip_seconds"] = clamp_max_clip_seconds(resolved.get("max_clip_seconds"))

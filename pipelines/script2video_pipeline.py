@@ -4,6 +4,7 @@ import shutil
 import json
 import logging
 import asyncio
+import subprocess
 import time
 import hashlib
 from pathlib import Path
@@ -16,12 +17,14 @@ from agents.best_image_selector import BestImageSelector
 import yaml
 from interfaces import *
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from tools.render_backend import RenderBackend
 from utils.provider_presets import resolve_chat_model_config
 from utils.skills import StageSkills
 from utils.review_config import review_config_from_workspace
-from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, estimate_speech_seconds, extract_dialogue_lines
+from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, emotional_delivery_seconds, extract_dialogue_lines
 from utils.script_fidelity import script_fidelity_error_message, script_fidelity_report
+from utils.visual_consistency import color_drift_report, drift_needs_reset, regrade_saturation_gain, restore_frame_grade
 from utils.image_selection import DEFAULT_IMAGE_CANDIDATES, image_candidate_count_from_config, validate_image_candidate_count
 from utils.render_geometry import normalize_render_geometry
 
@@ -184,6 +187,7 @@ class Script2VideoPipeline:
         resolved_review = dict(review_config or {"enabled": True, "max_retries": 2})
         self.review_enabled = bool(resolved_review.get("enabled", True))
         self.review_max_retries = max(0, min(5, int(resolved_review.get("max_retries", 2))))
+        self.review_chain_drift = bool(resolved_review.get("chain_drift", True))
         self.reviewer = None
         if self.review_enabled:
             from agents.orchestrator import OrchestratorReviewer
@@ -304,7 +308,7 @@ class Script2VideoPipeline:
             serialize=lambda shots: [shot.model_dump() if hasattr(shot, "model_dump") else shot for shot in shots],
             extra_context=(
                 f"Pipeline timing: default per-shot seconds {self._video_seconds():g}, "
-                f"total cap {self._max_total_seconds():g}s; per-shot duration_seconds come only from the script. "
+                f"total cap {self._max_total_seconds():g}s; per-shot duration_seconds start from the script and grow to fit full dialogue WITH its emotional delivery. "
                 f"Characters: {[character.identifier_in_scene for character in characters]}. "
                 f"Mechanical dialogue fit (words->seconds vs budget): {self._dialogue_fit(storyboard)}. "
                 f"Mechanical fidelity already verified (dialogue verbatim + shot count)."
@@ -357,14 +361,14 @@ class Script2VideoPipeline:
     def _dialogue_completion_window(self, audio_desc: Any, seconds: float) -> float:
         """When the dialogue must finish inside the clip.
 
-        Adaptive: normally 85% of the clip (a reaction beat stays), but a
-        tight shot - whose speech estimate nearly fills the budget - gets its
-        full estimated speech time plus a small margin. Demanding 85% there
-        guaranteed cut lines (the observed failure); the estimate is the
-        honest minimum the model needs.
+        Adaptive: normally 85% of the clip (a reaction beat stays), but a shot
+        whose speech estimate nearly fills the budget gets its full estimated
+        speech time plus a small margin. Emotional delivery is slower than raw
+        speech, so the window is driven by the emotion-aware estimate —
+        demanding completion at raw pace forced rushed, flat line reads.
         """
         try:
-            needed = estimate_speech_seconds(extract_dialogue_lines(str(audio_desc or "")))
+            needed = emotional_delivery_seconds(extract_dialogue_lines(str(audio_desc or "")))
         except Exception:
             needed = 0.0
         relaxed = min(seconds * 0.95, seconds - 0.2) if seconds > 1 else seconds
@@ -377,7 +381,7 @@ class Script2VideoPipeline:
         dialogue = []
         for shot in shots:
             audio = shot.get("audio_desc") if isinstance(shot, dict) else getattr(shot, "audio_desc", "") or ""
-            dialogue.append(estimate_speech_seconds(extract_dialogue_lines(str(audio or ""))))
+            dialogue.append(emotional_delivery_seconds(extract_dialogue_lines(str(audio or ""))))
         return {
             "shots": len(shots),
             "seconds_per_shot": self._video_seconds(),
@@ -553,6 +557,7 @@ class Script2VideoPipeline:
             config = yaml.safe_load(f)
 
         chat_model_args = resolve_chat_model_config(config["chat_model"]["init_args"])
+        chat_model_args["callbacks"] = [*chat_model_args.get("callbacks", []), *usage_tracking_callbacks(str(chat_model_args.get("model", "")), "script_pipeline_chat")]
         chat_model = init_chat_model(**chat_model_args)
         backend = RenderBackend.from_config(config)
 
@@ -561,6 +566,7 @@ class Script2VideoPipeline:
         if review_cfg.get("model"):
             review_args = resolve_chat_model_config(dict(config["chat_model"]["init_args"]))
             review_args["model"] = review_cfg["model"]
+            review_args["callbacks"] = [*review_args.get("callbacks", []), *usage_tracking_callbacks(str(review_args.get("model", "")), "script_pipeline_review")]
             review_chat = init_chat_model(**review_args)
         return cls(
             chat_model=chat_model,
@@ -639,6 +645,14 @@ class Script2VideoPipeline:
             quiet=quiet,
             progress=progress,
         )
+        self._validate_total_duration(storyboard)
+        # Mechanical dialogue-fit extension before the hard gate, same as
+        # plan_text_artifacts: a shot whose lines cannot fit its budget grows
+        # to the recommended duration (within the caps) instead of refusing
+        # the render. Runs AFTER _design_storyboard_with_review, so a review
+        # or fidelity bounce that regenerated the storyboard from the script's
+        # own too-fast timing is re-fitted here instead of failing the render.
+        self._adjust_dialogue_fit(storyboard, progress, quiet=quiet)
         self._validate_total_duration(storyboard)
         self._validate_dialogue_fit(storyboard)
         _emit_render_progress(progress, "storyboard_ready", "Storyboard ready", {"shot_count": len(storyboard), "duration_budget": self._duration_budget(storyboard), "dialogue_fit": self._dialogue_fit(storyboard)})
@@ -935,6 +949,11 @@ class Script2VideoPipeline:
         first_frame.png - the chain is literal pixels, no separate keyframe
         generation. Only shot 0 gets a generated keyframe (from the character
         portraits, in the frame phase).
+
+        The hand-off goes through _chain_hand_off_frame: drift is measured and
+        (when enabled) the small saturation/brightness each clip lost is
+        restored into chain_frame.png, so re-render decay cannot accumulate
+        across the chain.
         """
         previous_end_frame_path: Optional[str] = None
         for position, shot_description in enumerate(shot_descriptions):
@@ -965,7 +984,54 @@ class Script2VideoPipeline:
                 previous_end_frame_path=previous_end_frame_path,
             )
             video_path = os.path.join(self.working_dir, "shots", f"{shot_description.idx}", "video.mp4")
-            previous_end_frame_path = self._ensure_video_end_frame(video_path, shot_description.idx)
+            end_frame_path = self._ensure_video_end_frame(video_path, shot_description.idx)
+            end_frame_path = self._regrade_delivered_clip(video_path, shot_description.idx, end_frame_path) or end_frame_path
+            previous_end_frame_path = self._chain_hand_off_frame(shot_description.idx, end_frame_path, progress)
+
+    def _regrade_delivered_clip(self, video_path: str, shot_idx: int, end_frame_path: Optional[str]) -> Optional[str]:
+        """Fix the wash-out INSIDE the delivered clip, not just the hand-off.
+
+        5R restores the grade only for the NEXT clip's start frame — the clip
+        itself keeps its leak, so the final video still fades shot over shot
+        (video2: -14% cumulative saturation, worst on the last clip where no
+        hand-off follows to correct it). Here the delivered video is re-graded
+        toward its own first frame's mean saturation when the in-clip leak
+        crosses the reset threshold — ffmpeg-only, no model call, fail-open
+        (any error keeps the original clip). Returns the refreshed end-frame
+        path when a regrade ran, else the input path unchanged.
+        """
+        if not end_frame_path or not self.review_chain_drift:
+            return end_frame_path
+        if not bool(self.render_geometry.get("chain_grade_reset", True)):
+            return end_frame_path
+        start_frame = os.path.join(self.working_dir, "shots", f"{shot_idx}", "first_frame.png")
+        if not os.path.exists(start_frame) or not os.path.exists(video_path):
+            return end_frame_path
+        try:
+            report = color_drift_report(start_frame, end_frame_path)
+        except Exception:
+            return end_frame_path
+        if not drift_needs_reset(report):
+            return end_frame_path
+        gain = regrade_saturation_gain(report)
+        if gain <= 1.0:
+            return end_frame_path
+        graded_path = video_path + ".graded.mp4"
+        try:
+            result = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", video_path, "-vf", f"eq=saturation={gain:.4f}", "-c:a", "copy", graded_path],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return end_frame_path
+        if result.returncode != 0 or not os.path.exists(graded_path):
+            return end_frame_path
+        os.replace(graded_path, video_path)
+        refreshed = self._ensure_video_end_frame(video_path, shot_idx)
+        print(f"🎨 Shot {shot_idx} re-graded: in-clip saturation leak of {report['saturation_drop'] * 100:.1f}% restored (x{gain:.2f}) toward its opening grade.")
+        return refreshed or end_frame_path
 
     def _chain_first_frame_from_previous_clip(self, shot_idx: int, previous_end_frame_path: str) -> None:
         """Copy the previous clip's real end frame over this shot's keyframe.
@@ -980,6 +1046,71 @@ class Script2VideoPipeline:
             shutil.copy(previous_end_frame_path, target)
             print(f"🔗 Shot {shot_idx} first frame chained from the previous clip's end frame.")
         event.set()
+
+    def _chain_hand_off_frame(
+        self,
+        shot_idx: int,
+        end_frame_path: Optional[str],
+        progress: Callable[[str, str, Dict[str, Any] | None], None] | None = None,
+    ) -> Optional[str]:
+        """Measure this clip's color drift and hand the next clip a clean start.
+
+        The chain is the decay vector: each clip re-renders the previous clip's
+        pixels and loses 2-9% saturation, compounding shot over shot (video1
+        measured 91 -> 51 mean saturation across 10 shots). 5A: measure
+        start-vs-end and emit the numbers. 5R: when the leak crosses the small
+        reset threshold, restore the lost grade into chain_frame.png and hand
+        THAT forward — the real end frame (video_last_frame.png) stays
+        untouched for diagnostics. Fail-open: any error hands over the real
+        end frame (the previous behavior).
+        """
+        if not end_frame_path:
+            return end_frame_path
+        if not self.review_chain_drift:
+            return end_frame_path
+        start_frame = os.path.join(self.working_dir, "shots", f"{shot_idx}", "first_frame.png")
+        try:
+            if not os.path.exists(start_frame):
+                return end_frame_path
+            report = color_drift_report(start_frame, end_frame_path)
+            apply_reset = bool(self.render_geometry.get("chain_grade_reset", True)) and drift_needs_reset(report)
+            hand_off = end_frame_path
+            if apply_reset:
+                chain_path = os.path.join(self.working_dir, "shots", f"{shot_idx}", "chain_frame.png")
+                restore_frame_grade(end_frame_path, start_frame, chain_path)
+                hand_off = chain_path
+                print(
+                    f"🎨 Shot {shot_idx} end frame lost {report['saturation_drop'] * 100:.1f}% saturation — "
+                    f"chain hand-off grade-restored ({chain_path})."
+                )
+            if report.get("suspected"):
+                print(
+                    f"⚠️ Shot {shot_idx} lost {report['saturation_drop'] * 100:.1f}% saturation in ONE clip — "
+                    "suspected defect, not decay (VLM gate pending)."
+                )
+            _emit_render_progress(
+                progress,
+                "chain_drift",
+                f"Shot {shot_idx} chain drift {report['saturation_drop'] * 100:.1f}% saturation",
+                {
+                    "shot_idx": shot_idx,
+                    "saturation_start": round(report["start_sat"], 1),
+                    "saturation_end": round(report["end_sat"], 1),
+                    "saturation_drop_pct": round(report["saturation_drop"] * 100, 1),
+                    "brightness_drop_pct": round(report["value_drop"] * 100, 1),
+                    "suspected": bool(report.get("suspected")),
+                    "reset_applied": apply_reset,
+                    "hand_off_frame": os.path.basename(hand_off),
+                },
+            )
+            return hand_off
+        except Exception as exc:
+            logging.warning(
+                "Chain drift check failed for shot %s (%s) — handing over the untouched end frame",
+                shot_idx,
+                exc,
+            )
+            return end_frame_path
 
     async def generate_video_for_single_shot(
         self,
@@ -1335,6 +1466,96 @@ class Script2VideoPipeline:
                 names.append(name)
         return names
 
+    _OFF_CAMERA_RE = re.compile(r"off[\s-]*cam|behind[\s-]*(the[\s-]*)?(camera|lens)|off[\s-]*screen", re.IGNORECASE)
+
+    @classmethod
+    def _speaker_entries(cls, audio_desc: Any) -> List[Tuple[str, str]]:
+        """(raw speaker segment, quoted line text) per [Speaker] entry, in order.
+
+        The raw segment keeps any parenthetical markers — e.g. "Family member
+        (Off-camera, encouraging)" — so off-camera detection sees them.
+        """
+        entries: List[Tuple[str, str]] = []
+        for match in re.finditer(r"\[Speaker\]\s*([^\n:]+):\s*([^\n]*)", str(audio_desc or "")):
+            name = match.group(1).strip()
+            quoted = re.search(r'"([^"]{2,})"', match.group(2))
+            line_text = quoted.group(1) if quoted else match.group(2).strip()
+            entries.append((name, line_text))
+        return entries
+
+    def _speaker_map_text(self, shot_description: Any, audio_desc: Any) -> str:
+        """Inline per-line speaker attribution, right next to the dialogue.
+
+        Video models default to lip-syncing every quoted line onto the visible
+        person — the [Off-camera speaker] note at the bottom of the prompt sat
+        too far from the lines to stop it (the off-camera family line came out
+        in Grandma's voice). The map pins each line: on-camera = lip-synced by
+        the visible character; off-camera = an unseen voice behind the camera
+        with the on-screen mouth closed.
+        """
+        entries = self._speaker_entries(audio_desc)
+        if not entries:
+            return ""
+        characters = self._video_prompt_characters()
+        def _idxs(shot: Any, attr: str) -> List[int]:
+            value = shot.get(attr) if isinstance(shot, dict) else getattr(shot, attr, None)
+            return list(value or [])
+        visible_indices = sorted(set(_idxs(shot_description, "ff_vis_char_idxs") + _idxs(shot_description, "lf_vis_char_idxs")))
+        visible_names = set()
+        for index in visible_indices:
+            if isinstance(index, int) and 0 <= index < len(characters):
+                identifier = str(getattr(characters[index], "identifier_in_scene", "") or "").strip().lower()
+                if identifier:
+                    visible_names.add(identifier)
+        lines: List[str] = []
+        for position, (raw_name, line_text) in enumerate(entries, 1):
+            display = raw_name.split("(")[0].strip() or raw_name
+            is_off_camera = bool(self._OFF_CAMERA_RE.search(raw_name)) or (
+                bool(visible_names) and display.lower() not in visible_names
+            )
+            if is_off_camera:
+                lines.append(
+                    f'Line {position} "{line_text}" — {display}: OFF-CAMERA. Spoken by the unseen person behind '
+                    "the camera in a clearly different voice; the on-screen character's mouth stays CLOSED while "
+                    "this line plays (no lip-sync) — she only listens and reacts; this speaker never appears in frame."
+                )
+            else:
+                lines.append(
+                    f'Line {position} "{line_text}" — {display}: ON-CAMERA, lip-synced by the visible character while speaking.'
+                )
+        if len(lines) == 1 and "OFF-CAMERA" not in lines[0]:
+            return ""  # one on-camera speaker: the default needs no map
+        return "\n[Speaker map] Attribute every spoken line exactly as marked:\n" + "\n".join(lines)
+
+    def _background_audio_text(self, audio_desc: Any, *, chained: bool) -> str:
+        """Background music/ambience contract from the [Sound Effect] lines.
+
+        The script states the background per shot, and video models generate
+        audio per clip — without a lock each clip invents its own track, so
+        concatenated shots jump between different musics and the music competes
+        with the dialogue. The block pins the script-stated sound, low volume
+        under every line, and (chained renders are serial) seamless
+        continuation of the same track from the previous clip.
+        """
+        effects = re.findall(r"\[Sound Effect\]\s*([^\n]+)", str(audio_desc or ""))
+        stated = [effect.strip().rstrip(".") for effect in effects if effect.strip()]
+        if not stated:
+            return ""
+        parts = [
+            "\n[Background audio] The background sound for this clip is exactly what the script states — "
+            + " | ".join(stated) + ".",
+            "- Background music/ambience stays LOW under every spoken line: it never drowns, overlaps, or competes "
+            "with the dialogue, and it never contains speech or lyrics of its own.",
+            "- Keep the same background track, mood and instrumentation as the rest of the video — no new song "
+            "intro, no genre or instrument change, no sudden volume jump inside the clip.",
+        ]
+        if chained:
+            parts.append(
+                "- This clip continues from the previous clip: the background music/ambience continues seamlessly "
+                "from it — the same track, same mood, same level; no restart and no fade to silence."
+            )
+        return "\n".join(parts)
+
     def _fallback_voice_features(self, character: Any) -> Optional[str]:
         """Derive a minimal voice identity when the extractor left voice_features empty.
 
@@ -1380,13 +1601,46 @@ class Script2VideoPipeline:
         wanted = sorted(set(_idxs(shot_description, "ff_vis_char_idxs") + _idxs(shot_description, "lf_vis_char_idxs")))
         characters = self._video_prompt_characters()
         lines: List[str] = []
+        covered_names = set()
+        visible_names = set()
         for idx in wanted:
             if not isinstance(idx, int) or not 0 <= idx < len(characters):
                 continue
+            identifier = str(getattr(characters[idx], "identifier_in_scene", "") or "").strip().lower()
+            if identifier:
+                visible_names.add(identifier)
             voice = getattr(characters[idx], "voice_features", None) or self._fallback_voice_features(characters[idx])
             if voice:
                 name = getattr(characters[idx], "identifier_in_scene", f"character {idx}")
                 lines.append(f"{name}: {voice}")
+                covered_names.add(str(name).strip().lower())
+        # Off-camera speakers get a pinned voice too — they are never in the
+        # visible-character lists, so without this the model had no anchor for
+        # their voice and gave their lines to the on-screen character (p4, p11).
+        # Only when the shot's visibility is actually known (characters.json +
+        # ff/lf indexes) — otherwise nobody here can be labelled off-camera.
+        audio = shot_description.get("audio_desc") if isinstance(shot_description, dict) else getattr(shot_description, "audio_desc", None)
+        if visible_names:
+            for raw_name, _line_text in self._speaker_entries(audio):
+                display = raw_name.split("(")[0].strip() or raw_name
+                key = display.lower()
+                if key in covered_names:
+                    continue
+                covered_names.add(key)
+                if not (self._OFF_CAMERA_RE.search(raw_name) or key not in visible_names):
+                    continue
+                voice = None
+                for character in characters:
+                    identifier = str(getattr(character, "identifier_in_scene", "") or "").strip().lower()
+                    if identifier and (identifier in key or key in identifier):
+                        voice = getattr(character, "voice_features", None) or self._fallback_voice_features(character)
+                        break
+                if not voice:
+                    voice = "an unseen adult voice from behind the camera, clearly distinct from every on-screen voice"
+                lines.append(
+                    f"{display} (off-camera, never visible): {voice} — heard from behind the camera, clearly "
+                    "distinct from every on-screen character's voice"
+                )
         if not lines:
             return ""
         return (
@@ -1400,11 +1654,14 @@ class Script2VideoPipeline:
             return value if value is not None else default
 
         prompt = _field("motion_desc") + "\n" + _field("audio_desc")
+        prompt += self._speaker_map_text(shot_description, _field("audio_desc"))
         prompt += f"\n(Duration: approximately {int(round(seconds))} seconds.)"
         dialogue_window = self._dialogue_completion_window(_field("audio_desc"), seconds)
         prompt += (
             f"\nDeliver all spoken dialogue naturally across the clip: every line must be fully completed within the first "
-            f"{max(1, round(dialogue_window))} seconds of the clip, leaving a short beat for reaction."
+            f"{max(1, round(dialogue_window))} seconds of the clip, leaving a short beat for reaction. "
+            "Speak at a natural, lively conversational pace — expressive and clear but efficient: never dragged out, "
+            "never slowed to fill the clip, and never rushed to the point of blurting."
         )
         prompt += (
             "\nSpeak every quoted dialogue line exactly as written, in its original language — never translate, "
@@ -1427,6 +1684,7 @@ class Script2VideoPipeline:
                 "Never deliver an off-camera line with an on-screen character's voice; the on-screen character's "
                 "mouth stays closed while the off-camera line plays."
             )
+        prompt += self._background_audio_text(_field("audio_desc"), chained=chained)
         screen_guidance = shot_description.get("screen_guidance") if isinstance(shot_description, dict) else getattr(shot_description, "screen_guidance", None)
         if screen_guidance:
             guidance = str(screen_guidance).strip().rstrip(".")
@@ -1735,6 +1993,25 @@ class Script2VideoPipeline:
         return shot_descriptions
 
 
+    @staticmethod
+    def _shot_description_matches_brief(existing: Any, brief: Any) -> bool:
+        """A saved description is reusable only when the brief it was decomposed
+        from still matches. The storyboard can change after decompose (review
+        bounce, script edit, dialogue-fit extension); rendering the old
+        description would use the previous plan's timing and dialogue
+        (observed: description 5.0s vs storyboard 3.5s)."""
+        def _as_seconds(value: Any) -> Optional[float]:
+            return float(value) if isinstance(value, (int, float)) else None
+
+        return (
+            existing.idx == brief.idx
+            and bool(existing.is_last) == bool(brief.is_last)
+            and existing.cam_idx == brief.cam_idx
+            and (existing.audio_desc or "") == (brief.audio_desc or "")
+            and (existing.visual_desc or "") == (brief.visual_desc or "")
+            and _as_seconds(existing.duration_seconds) == _as_seconds(brief.duration_seconds)
+        )
+
     async def decompose_visual_description_for_single_shot_brief_description(
         self,
         shot_brief_description: ShotBriefDescription,
@@ -1747,7 +2024,18 @@ class Script2VideoPipeline:
         if os.path.exists(shot_description_path):
             with open(shot_description_path, 'r', encoding='utf-8') as f:
                 shot_description = ShotDescription.model_validate(json.load(f))
-            _pipeline_print(quiet, f"🚀 Loaded shot {shot_brief_description.idx} description from existing file.")
+            if self._shot_description_matches_brief(shot_description, shot_brief_description):
+                _pipeline_print(quiet, f"🚀 Loaded shot {shot_brief_description.idx} description from existing file.")
+            else:
+                _pipeline_print(quiet, f"♻️ Storyboard changed for shot {shot_brief_description.idx} (audio/timing/visual) — re-decomposing instead of rendering the stale description.")
+                shot_description = await self.storyboard_artist.decompose_visual_description(
+                    shot_brief_desc=shot_brief_description,
+                    characters=characters,
+                    retry_timeout=120,
+                )
+                shot_description = _normalize_model_list([shot_description], ShotDescription, "shot_description")[0]
+                with open(shot_description_path, 'w', encoding='utf-8') as f:
+                    json.dump(shot_description.model_dump(), f, ensure_ascii=False, indent=4)
         else:
             shot_description = await self.storyboard_artist.decompose_visual_description(
                 shot_brief_desc=shot_brief_description,

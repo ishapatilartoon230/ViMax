@@ -2,6 +2,7 @@ from langchain_community.vectorstores import FAISS
 from interfaces import Event, Scene
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal, Tuple, Dict
 from langchain_core.output_parsers import PydanticOutputParser
@@ -72,6 +73,7 @@ class SceneExtractor:
             api_key=api_key,
             base_url=base_url,
             model_provider="openai",
+            callbacks=usage_tracking_callbacks(chat_model, "scene_extractor"),
         )
         self.novel_skills = (novel_skills or "").strip()
 

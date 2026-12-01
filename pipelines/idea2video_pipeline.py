@@ -10,6 +10,7 @@ import asyncio
 import json
 import yaml
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from tools.render_backend import RenderBackend
 from utils.provider_presets import resolve_chat_model_config
 from utils.skills import StageSkills
@@ -66,6 +67,7 @@ class Idea2VideoPipeline:
             config = yaml.safe_load(f)
 
         chat_model_args = resolve_chat_model_config(config["chat_model"]["init_args"])
+        chat_model_args["callbacks"] = [*chat_model_args.get("callbacks", []), *usage_tracking_callbacks(str(chat_model_args.get("model", "")), "idea_pipeline_chat")]
         chat_model = init_chat_model(**chat_model_args)
         backend = RenderBackend.from_config(config)
 

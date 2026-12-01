@@ -3,6 +3,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import PydanticOutputParser
 from utils.robust_json_parser import TrailingCommaTolerantPydanticOutputParser as PydanticOutputParser
 from langchain.chat_models import init_chat_model
+from utils.usage import usage_tracking_callbacks
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -343,6 +344,7 @@ class ScriptPlanner:
             model_provider=model_provider,
             base_url=base_url,
             api_key=api_key,
+            callbacks=usage_tracking_callbacks(chat_model, "script_planner"),
         )
         self.planning_skills = (planning_skills or "").strip()
 

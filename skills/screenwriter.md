@@ -8,7 +8,7 @@
 - Hook in the first 2 seconds: open mid-action or mid-line, never on an empty establishing description.
 - One visual action per beat. If a beat contains two actions, split it into two beats.
 - Dialogue is spoken aloud and short (roughly max 10 words per line). One line per character per beat.
-- Dialogue must fit the shot's time: speech runs ~2.8 words/second plus 0.3s between lines, so N seconds holds at most (N − 0.3×(L−1)) × 2.8 words across L lines. Count the words against each shot's duration before finalizing — shorten lines or move them to another shot when they cannot finish; never write dialogue that will be cut mid-sentence.
+- Dialogue is spoken at ~2.8 words/second plus 0.3s between lines — count words against each shot's duration to keep the pacing natural. Lines that run over are fine: the shot's duration is extended mechanically, so never truncate a thought or drop a line to force the fit.
 - Scene count and shot counts must fit the requested total duration with realistic per-shot budgets (a beat that cannot be read in ~3 seconds is two beats).
 
 ## Carry visual specifics downstream

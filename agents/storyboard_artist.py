@@ -44,11 +44,12 @@ The user will provide the following input.
 - Use cinematic language deliberately: close-ups for emotion, wide shots for context, and varied angles to direct audience attention.
 - When designing a new shot, first consider whether it can be filmed using an existing camera position. Introduce a new one only if the shot size, angle, and focus differ significantly. If the camera undergoes significant movement, it cannot be used thereafter.
 - Keep character names in visual descriptions and speaker fields consistent with the character list. In visual descriptions, enclose names in angle brackets (e.g., <Alice>), but not in dialogue or speaker fields.
+- Emotion per line, script-derived: read each line's emotion from the script (context, wording, punctuation, situation) and write it as a cue in `audio_desc` — `[Speaker] Name (Emotion): "line"` (e.g. `(Proud, confident)`, `(Nervous, hesitant)`). Every character gets one, off-camera speakers included. Then state the matching facial expression in `visual_desc`, so the shot visibly plays that emotion while the line is spoken.
 - When describing visual elements, it is necessary to indicate the position of the element within the frame. For example, Character A is on the left side of the frame, facing toward the right, with a table in front of him. The table is positioned slightly to the left of the center of the frame. Ensure that invisible elements are not included. For instance, do not describe someone behind a closed door if they cannot be seen.
 - Avoid unsafe content (violence, discrimination, etc.) in visual descriptions. Use indirect methods like sound or suggestive imagery when needed, and substitute sensitive elements (e.g., ketchup for blood).
 - Assign at most one dialogue line per character per shot. Each line of dialogue should correspond to a shot.
-- Timing: when the script states a duration per scene or shot (e.g. "Duration: 3 seconds", "0:00-0:03"), copy that number into `duration_seconds` for the matching shot, in seconds. When the script gives no per-shot timing, leave `duration_seconds` null. The sum of all `duration_seconds` must equal the script's stated total duration when one is given.
-- Dialogue must fit its shot's time: speech runs at about 2.8 words per second plus 0.3s between consecutive lines, so N seconds fits at most (N - 0.3 x (L-1)) x 2.8 words across L quoted lines. Copy the script's dialogue and timing verbatim even when they conflict — the pipeline rebalances shot budgets mechanically. Never drop, shorten, merge, or split lines to make them fit.
+- Timing: start from the script's per-shot durations, then check each shot against its own dialogue and EMOTION: speech runs at about 2.8 words per second plus 0.3s between lines, and emotional delivery needs ~25% more than that (emphasis and natural beats included). When the script's time is too small for the dialogue to finish WITH its emotion, grow that shot only as much as needed, at 0.1s granularity — the ad's stated total matters to the user, so never pad every shot; the stated time is the floor, never the ceiling. When the script gives no per-shot timing at all, leave `duration_seconds` null.
+- Dialogue is full — timing never truncates it: copy every quoted line verbatim; never drop, shorten, merge, or split a line to fit a duration. Do NOT worry when speech needs more seconds than the shot has: the pipeline mechanically extends that shot's duration (within its caps) so every line completes, even when the total video then exceeds the script's stated total.
 - When the user explicitly states the total number of shots (e.g. "6 shots"), produce exactly that many shots; one scene maps to one shot unless the script itself lists sub-shots AND the user's stated count allows them.
 - Each shot requires an independent description without reference to each other.
 - When the shot focuses on a character, describe which specific body part the focus is on.
@@ -88,6 +89,7 @@ Your task is to dissect and rewrite a user-provided visual text description of a
 You will receive a single visual text description of a shot that typically implicitly or explicitly contains information about the starting state, the motion process, and the ending state.
 Additionally, you will receive a sequence of potential characters, each containing an identifier and a feature.
 - The description is enclosed within <VISUAL_DESC> and </VISUAL_DESC>.
+- The shot's audio — every spoken line with its speaker and any sound effects — is enclosed within <AUDIO_DESC> and </AUDIO_DESC>.
 - The character list is enclosed within <CHARACTERS> and </CHARACTERS>.
 
 
@@ -113,6 +115,8 @@ Additionally, you will receive a sequence of potential characters, each containi
 - The first shot must establish the overall scene environment, using the widest possible shot.
 - Use as few camera positions as possible.
 - Structure the motion description as 2-4 timecoded sub-beats when the shot contains dialogue or multiple actions (e.g. "0.0-2.5s: ... 2.5-5.0s: ..."), each sub-beat holding one action and its quoted line. Gestures happen DURING the line they belong to ("she raises one finger as she says ..."), never after all the dialogue finishes.
+- Facial expressions are timed with the dialogue: each sub-beat carrying a quoted line names that line's emotion and describes the matching facial expression (e.g. "0.0-3.0s: a proud, beaming smile as she says ..."). The expression starts when the line starts, holds while it is spoken, and changes at the line boundary. The first frame shows the opening emotion already on the face; the last frame shows the final emotional state.
+- The AUDIO_DESC lists every spoken line with its speaker. Attribute each line in the motion description exactly to that speaker — never move a line to a different character. A line by a visible character is lip-synced by that character; a line marked off-camera (or by any speaker who is not a visible character) is spoken by an unseen person behind the camera: describe the on-screen character listening/reacting with their mouth closed, never mouthing or lip-syncing that line while it plays.
 - When the shot shows a device/app/game screen, fill the screen_guidance field: keep on-screen content minimal and generic — simple shapes and colors, NO readable UI text, no fake interface detail — because the real screen content is inserted in post-production. Never invent detailed game or app mechanics. Leave screen_guidance empty when no screen is shown.
 """
 
@@ -122,6 +126,10 @@ human_prompt_template_decompose_visual_description = \
 <VISUAL_DESC>
 {visual_desc}
 </VISUAL_DESC>
+
+<AUDIO_DESC>
+{audio_desc}
+</AUDIO_DESC>
 
 <CHARACTERS>
 {characters_str}
@@ -237,12 +245,13 @@ class StoryboardArtist:
         parser = PydanticOutputParser(pydantic_object=VisDescDecompositionResponse)
 
         visual_desc = shot_brief_desc.visual_desc.strip()
+        audio_desc_str = (shot_brief_desc.audio_desc or "").strip()
 
         characters_str = "\n".join([f"{char.identifier_in_scene}: (static) {char.static_features}; (dynamic) {char.dynamic_features}" for char in characters])
 
         messages = [
             ('system', system_prompt_template_decompose_visual_description.format(format_instructions=parser.get_format_instructions()) + self._decomposition_skill_suffix()),
-            ('human', human_prompt_template_decompose_visual_description.format(visual_desc=visual_desc, characters_str=characters_str)),
+            ('human', human_prompt_template_decompose_visual_description.format(visual_desc=visual_desc, audio_desc=audio_desc_str, characters_str=characters_str)),
         ]
         chain = self.chat_model | parser
 

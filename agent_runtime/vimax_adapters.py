@@ -40,6 +40,7 @@ from .config import image_num_candidates
 from utils.image_selection import DEFAULT_IMAGE_CANDIDATES
 from utils.render_geometry import resolve_render_geometry
 from .tools import ToolArgumentSchema, ToolRuntimeContext, ToolSpec
+from utils.usage import configure_usage, log_render_report, log_usage_summary, usage_tracking_callbacks, usage_tracker
 
 
 class _UnavailableGenerator:
@@ -52,6 +53,7 @@ class _UnavailableGenerator:
 
 def build_vimax_adapter_specs(workspace_root: str | Path, session_index: Any) -> list[ToolSpec]:
     adapter = ViMaxAdapters(Path(workspace_root), session_index)
+    configure_usage(workspace_root, session_index)
     return [
         ToolSpec(
             name="vimax_narrative_planning",
@@ -100,6 +102,18 @@ def build_vimax_adapter_specs(workspace_root: str | Path, session_index: Any) ->
                 "session_id": ToolArgumentSchema(str, required=False, default=""),
                 "mode": ToolArgumentSchema(str, required=False, default="foreground"),
                 "force": ToolArgumentSchema(bool, required=False, default=False),
+            },
+        ),
+        ToolSpec(
+            name="vimax_credit_usage",
+            description=(
+                "Report estimated credit usage (USD) per model: LLM/script calls, image generations, and video generations. "
+                "Every call is also logged to .vimax/logs/credit_usage.jsonl and each finished render writes credit_usage.json next to the video. "
+                "Pass session_id to scope to one session; omit it to report all sessions."
+            ),
+            handler=adapter.vimax_credit_usage,
+            schema={
+                "session_id": ToolArgumentSchema(str, required=False, default=""),
             },
         ),
     ]
@@ -179,6 +193,7 @@ class ViMaxAdapters:
                 timeout=_llm_request_timeout_seconds(),
                 max_retries=0,
                 max_completion_tokens=_narrative_max_tokens(),
+                callbacks=usage_tracking_callbacks(model_name, "review_chat"),
             )
         except Exception as exc:
             logging.warning("Could not build review model %s (%s); reviews use the main model", model_name, exc)
@@ -476,8 +491,28 @@ class ViMaxAdapters:
             return ToolResult("vimax_render_video", False, message, payload)
 
         if render_mode in ("idea2video", "script2video"):
-            from utils.dialogue_fit import dialogue_fit_error_message
+            from utils.dialogue_fit import dialogue_fit_error_message, extend_storyboard_files
 
+            # Mechanical self-heal before refusing: the persisted storyboard can
+            # still carry the script's own too-fast durations (e.g. a review
+            # bounce regenerated it from the script) even though extension is
+            # possible. Apply the same extension to the same artifact the
+            # pipeline validates (storyboard.json), sync the decomposed shot
+            # descriptions, then recompute the fit — a render now bounces to
+            # the user only when extension is genuinely impossible (cap-bound).
+            mode_dir = working_dir / ("idea2video" if render_mode == "idea2video" else "script2video")
+            storyboard_paths = sorted(mode_dir.glob("scene_*/storyboard.json")) if render_mode == "idea2video" else [mode_dir / "storyboard.json"]
+            applied: list[dict[str, Any]] = []
+            for storyboard_path in storyboard_paths:
+                applied.extend(extend_storyboard_files(
+                    str(storyboard_path),
+                    float(render_geometry.get("video_seconds", 8.0)),
+                    float(render_geometry.get("max_total_video_seconds", 40.0)),
+                    per_shot_cap=float(render_geometry.get("max_clip_seconds", 10.0)),
+                    shots_dir=str(mode_dir / "shots") if render_mode == "script2video" else str(storyboard_path.parent / "shots"),
+                ))
+            if applied and runtime:
+                runtime.emit_progress("Extended shots to fit their dialogue", stage="dialogue_fit_extended", metadata={"session_id": session_id, "adjustments": applied})
             fit = _planned_dialogue_fit(working_dir, render_mode, render_geometry)
             fit_error = dialogue_fit_error_message(fit)
             if fit_error:
@@ -507,6 +542,7 @@ class ViMaxAdapters:
 
         self.session_index.update_stage(session_id, "rendering", "Rendering video artifacts")
         _write_render_status(working_dir, status="rendering", payload={"session_id": session_id, "render_started": True, "render_completed": False})
+        usage_tracker().begin_render()
         try:
             chat_model = _build_chat_model()
             image_generator = _build_image_generator()
@@ -521,6 +557,7 @@ class ViMaxAdapters:
                     final_video = await idea_pipeline(idea=str(session.get("idea", "")), user_requirement=str(session.get("user_requirement", "")), style=str(session.get("style", "")), quiet=True, progress=_pipeline_progress(runtime, session_id))
                 self.session_index.update_stage(session_id, "rendered", "Final video rendered")
                 payload = {"session_id": session_id, "render_mode": "idea2video", "render_started": True, "render_completed": True, "final_video_path": str(Path(final_video).resolve().relative_to(self.workspace_root)), "missing": []}
+                self._finalize_render_usage(working_dir, payload, session_id, "idea2video")
                 _write_render_status(working_dir, status="rendered", payload=payload)
                 return ToolResult("vimax_render_video", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
             if _script_mode_ready(checklist):
@@ -532,6 +569,7 @@ class ViMaxAdapters:
                     final_video = await pipeline(script=script_text, user_requirement=str(session.get("user_requirement", "")), style=str(session.get("style", "")), characters=characters, quiet=True, progress=_pipeline_progress(runtime, session_id))
                 self.session_index.update_stage(session_id, "rendered", "Final video rendered")
                 payload = {"session_id": session_id, "render_mode": "script2video", "render_started": True, "render_completed": True, "final_video_path": str(Path(final_video).resolve().relative_to(self.workspace_root)), "missing": []}
+                self._finalize_render_usage(working_dir, payload, session_id, "script2video")
                 _write_render_status(working_dir, status="rendered", payload=payload)
                 return ToolResult("vimax_render_video", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
             if _novel_mode_ready(checklist):
@@ -553,9 +591,13 @@ class ViMaxAdapters:
                     "scene_count": render_result.get("scene_count", 0),
                     "missing": [],
                 }
+                self._finalize_render_usage(working_dir, payload, session_id, "novel2video")
                 _write_render_status(working_dir, status="rendered", payload=payload)
                 return ToolResult("vimax_render_video", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
         except Exception as exc:
+            # Close the per-video usage scope so a failed render does not
+            # leak its cost into the next video's report.
+            usage_tracker().end_render()
             unwrapped = _unwrap_retry_error(exc)
             error_text = _sanitize_error_text(str(unwrapped))
             wrapped_error_text = _sanitize_error_text(str(exc))
@@ -578,6 +620,28 @@ class ViMaxAdapters:
         _write_render_status(working_dir, status="dependency_missing", payload=payload)
         return ToolResult("vimax_render_video", False, "No render mode matched current session.", payload)
 
+    async def vimax_credit_usage(self, args: dict[str, Any], runtime: ToolRuntimeContext | None = None) -> ToolResult:
+        """Report estimated credit usage per model, scoped to a session or global."""
+        session_id = str(args.get("session_id", "") or "").strip()
+        scope = session_id or None
+        totals = usage_tracker().totals(scope)
+        payload = {"session_id": session_id, **totals}
+        return ToolResult("vimax_credit_usage", True, usage_tracker().summary(scope), payload)
+
+    def _finalize_render_usage(self, working_dir: Path, payload: dict[str, Any], session_id: str, render_mode: str) -> None:
+        """Attach the per-video cost report to the render result and persist it."""
+        report = usage_tracker().end_render()
+        payload["credit_usage_this_video"] = report
+        payload["credit_usage"] = log_usage_summary(session_id)
+        log_render_report(report, session_id, render_mode)
+        try:
+            (working_dir / "credit_usage.json").write_text(
+                json.dumps({"session_id": session_id, "render_mode": render_mode, "completed_at": datetime.now().isoformat(timespec="seconds"), **report}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            logging.debug("could not write credit_usage.json", exc_info=True)
+
     def _resolve_session(self, session_id: str, *, idea: str, script: str, user_requirement: str, style: str) -> dict[str, Any]:
         requested_source = idea or script
         if session_id:
@@ -598,6 +662,7 @@ class ViMaxAdapters:
             else:
                 session = self.session_index.active() or self.session_index.create(idea=requested_source, user_requirement=user_requirement, style=style)
         self._update_session_metadata(session["session_id"], idea=requested_source, user_requirement=user_requirement, style=style)
+        usage_tracker().set_active_session(session["session_id"])
         return self.session_index.get(session["session_id"]) or session
 
     def _session_is_empty(self, session: dict[str, Any]) -> bool:
@@ -749,6 +814,7 @@ def _build_chat_model() -> Any:
         timeout=_llm_request_timeout_seconds(),
         max_retries=0,
         max_completion_tokens=_narrative_max_tokens(),
+        callbacks=usage_tracking_callbacks(llm_model(), "pipeline_chat"),
     )
 
 

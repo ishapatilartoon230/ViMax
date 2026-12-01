@@ -5,9 +5,11 @@ Reads an optional ``review:`` section from ``configs/agent.local.yaml``:
     review:
       enabled: true
       max_retries: 2
+      chain_drift: true
 
-Environment overrides: ``VIMAX_REVIEW_ENABLED`` (0/false/off disables) and
-``VIMAX_REVIEW_MAX_RETRIES``. Defaults: enabled, 2 retries per stage.
+Environment overrides: ``VIMAX_REVIEW_ENABLED`` (0/false/off disables),
+``VIMAX_REVIEW_MAX_RETRIES`` and ``VIMAX_REVIEW_CHAIN_DRIFT``. Defaults:
+enabled, 2 retries per stage, chain-drift measurement on.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ def review_config_from_workspace(workspace_root: str | Path | None = None) -> Di
     enabled = True
     max_retries = 2
     model = ""
+    chain_drift = True
     if workspace_root is not None:
         root = Path(workspace_root).resolve()
         section = _load_review_section_cached(str(root))
@@ -50,6 +53,9 @@ def review_config_from_workspace(workspace_root: str | Path | None = None) -> Di
         model_raw = section.get("model")
         if isinstance(model_raw, str) and model_raw.strip():
             model = model_raw.strip()
+        chain_raw = section.get("chain_drift")
+        if chain_raw is not None:
+            chain_drift = str(chain_raw).strip().lower() in _TRUTHY
     env_enabled = os.environ.get("VIMAX_REVIEW_ENABLED", "").strip().lower()
     if env_enabled:
         enabled = env_enabled in _TRUTHY
@@ -59,4 +65,7 @@ def review_config_from_workspace(workspace_root: str | Path | None = None) -> Di
     env_model = os.environ.get("VIMAX_REVIEW_MODEL", "").strip()
     if env_model:
         model = env_model
-    return {"enabled": enabled, "max_retries": max_retries, "model": model}
+    env_chain = os.environ.get("VIMAX_REVIEW_CHAIN_DRIFT", "").strip().lower()
+    if env_chain:
+        chain_drift = env_chain in _TRUTHY
+    return {"enabled": enabled, "max_retries": max_retries, "model": model, "chain_drift": chain_drift}
