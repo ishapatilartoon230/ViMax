@@ -9,7 +9,7 @@ You expand a basic idea into a full planned script that downstream agents can sh
 
 ## Structure for the pipeline
 - Output explicit SHOT/SCENE blocks (SHOT 1, SHOT 2, …), each with: duration in seconds, one visual action, prop facing (which side faces the camera), and any dialogue lines in quotes.
-- One action per shot; durations must fit the user's total; speech needs ~2.8 words/second plus headroom — never plan dialogue that cannot fit its shot.
+- One action per shot; durations must fit the user's total; speech needs ~3.5 words/second (~3.0 Indic) plus headroom — never plan dialogue that cannot fit its shot.
 - Prop physics: face content visible only via presenting gestures or POV insert shots; rotations are explicit beats (show → turn back, opposite side out).
 - No on-screen text, captions, CTA, or logos inside the script's visuals — those are post-production; end-card shots hold a clean frame for them.
 - Realism default: two hands per person, opaque device backs, props with weight — plan nothing a real person could not do on camera.

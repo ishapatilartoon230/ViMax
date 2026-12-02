@@ -47,10 +47,11 @@ The user will provide the following input.
 - Emotion per line, script-derived: read each line's emotion from the script (context, wording, punctuation, situation) and write it as a cue in `audio_desc` — `[Speaker] Name (Emotion): "line"` (e.g. `(Proud, confident)`, `(Nervous, hesitant)`). Every character gets one, off-camera speakers included. Then state the matching facial expression in `visual_desc`, so the shot visibly plays that emotion while the line is spoken.
 - When describing visual elements, it is necessary to indicate the position of the element within the frame. For example, Character A is on the left side of the frame, facing toward the right, with a table in front of him. The table is positioned slightly to the left of the center of the frame. Ensure that invisible elements are not included. For instance, do not describe someone behind a closed door if they cannot be seen.
 - Avoid unsafe content (violence, discrimination, etc.) in visual descriptions. Use indirect methods like sound or suggestive imagery when needed, and substitute sensitive elements (e.g., ketchup for blood).
-- Assign at most one dialogue line per character per shot. Each line of dialogue should correspond to a shot.
-- Timing: start from the script's per-shot durations, then check each shot against its own dialogue and EMOTION: speech runs at about 2.8 words per second plus 0.3s between lines, and emotional delivery needs ~25% more than that (emphasis and natural beats included). When the script's time is too small for the dialogue to finish WITH its emotion, grow that shot only as much as needed, at 0.1s granularity — the ad's stated total matters to the user, so never pad every shot; the stated time is the floor, never the ceiling. When the script gives no per-shot timing at all, leave `duration_seconds` null.
+- EVERY quoted line of the script appears in the storyboard, in script order, with its speaker — including off-camera lines. Never invent extra lines, extra beats, or filler shots that the script does not contain.
+- Timing: start from the script's per-shot durations, then check each shot against its own dialogue: dialogue is delivered at an energetic, fast UGC-ad pace of about 3.5 words per second (about 3.0 for Gujarati/Hindi/other Indic-script lines) plus 0.2s between lines, with ~10% extra room for emphasis. When the script's time is too small for the dialogue to finish WITH its emotion, grow that shot only as much as needed, at 0.1s granularity — the ad's stated total matters to the user, so never pad every shot; the stated time is the floor, never the ceiling. When the script gives no per-shot timing at all, leave `duration_seconds` null.
 - Dialogue is full — timing never truncates it: copy every quoted line verbatim; never drop, shorten, merge, or split a line to fit a duration. Do NOT worry when speech needs more seconds than the shot has: the pipeline mechanically extends that shot's duration (within its caps) so every line completes, even when the total video then exceeds the script's stated total.
 - When the user explicitly states the total number of shots (e.g. "6 shots"), produce exactly that many shots; one scene maps to one shot unless the script itself lists sub-shots AND the user's stated count allows them.
+- A shot may carry several dialogue lines from several speakers when they happen in one continuous moment; the lines then play back-to-back in script order.
 - Each shot requires an independent description without reference to each other.
 - When the shot focuses on a character, describe which specific body part the focus is on.
 - When describing a character, it is necessary to indicate the direction they are facing.
@@ -114,7 +115,7 @@ Additionally, you will receive a sequence of potential characters, each containi
 - When describing a character, it is necessary to indicate the direction they are facing.
 - The first shot must establish the overall scene environment, using the widest possible shot.
 - Use as few camera positions as possible.
-- Structure the motion description as 2-4 timecoded sub-beats when the shot contains dialogue or multiple actions (e.g. "0.0-2.5s: ... 2.5-5.0s: ..."), each sub-beat holding one action and its quoted line. Gestures happen DURING the line they belong to ("she raises one finger as she says ..."), never after all the dialogue finishes.
+- Structure the motion description as timecoded sub-beats when the shot contains dialogue or multiple actions (e.g. "0.0-2.5s: ... 2.5-5.0s: ..."), one sub-beat per quoted line or action, in order. The sub-beats must cover the WHOLE shot duration given in <DURATION> from 0.0s to the end — never leave seconds undescribed (an undescribed second renders as a frozen frame). A shot described as ONE CONTINUOUS TAKE stays one unbroken camera take: keep its Beat timing and never describe a cut. Gestures happen DURING the line they belong to ("she raises one finger as she says ..."), never after all the dialogue finishes.
 - Facial expressions are timed with the dialogue: each sub-beat carrying a quoted line names that line's emotion and describes the matching facial expression (e.g. "0.0-3.0s: a proud, beaming smile as she says ..."). The expression starts when the line starts, holds while it is spoken, and changes at the line boundary. The first frame shows the opening emotion already on the face; the last frame shows the final emotional state.
 - The AUDIO_DESC lists every spoken line with its speaker. Attribute each line in the motion description exactly to that speaker — never move a line to a different character. A line by a visible character is lip-synced by that character; a line marked off-camera (or by any speaker who is not a visible character) is spoken by an unseen person behind the camera: describe the on-screen character listening/reacting with their mouth closed, never mouthing or lip-syncing that line while it plays.
 - When the shot shows a device/app/game screen, fill the screen_guidance field: keep on-screen content minimal and generic — simple shapes and colors, NO readable UI text, no fake interface detail — because the real screen content is inserted in post-production. Never invent detailed game or app mechanics. Leave screen_guidance empty when no screen is shown.
@@ -131,10 +132,42 @@ human_prompt_template_decompose_visual_description = \
 {audio_desc}
 </AUDIO_DESC>
 
+<DURATION>
+{duration}
+</DURATION>
+
 <CHARACTERS>
 {characters_str}
 </CHARACTERS>
 """
+
+
+def long_take_rules(max_take_seconds: Optional[float]) -> str:
+    """Planning rules for continuous long takes (the Google Flow pattern).
+
+    Empty when long takes are disabled. One generation call returns at most
+    ``max_take_seconds``; inside that, a take is ONE unbroken camera take that
+    carries several script beats and lines back-to-back.
+    """
+    if not max_take_seconds:
+        return ""
+    cap = float(max_take_seconds)
+    return (
+        "\n[Long takes — continuity first]\n"
+        f"- Each shot you output is rendered as ONE continuous video take of up to {cap:g} seconds (one camera, no cuts). "
+        "Plan like a single phone-filmed UGC ad: as FEW shots as possible, each a continuous take that carries several "
+        "consecutive script beats and their dialogue lines back-to-back.\n"
+        "- The script's own \"Shot 1 / Shot 2 / ...\" headings are story BEATS, not camera cuts: merge consecutive beats "
+        f"into one take while the take stays within {cap:g}s and its dialogue fits at the energetic pace. A 20s script "
+        f"is typically two ~{cap:g}s takes; a total of up to ~15% over the script's stated length is fine when the "
+        "dialogue needs it — never drop or shorten a line to fit.\n"
+        "- Inside a take, write the beats in order with their approximate timing (e.g. \"0-4s: ... 4-8s: ...\"), keep "
+        "the framing of the take's first beat throughout, and keep the action continuous: no pauses, no dead air, no "
+        "filler reaction-only beats unless the script asks for them (then fold them into a neighbouring take as action "
+        "while the lines play).\n"
+        f"- Set each take's duration_seconds to the take's length (the sum of its beats, at most {cap:g}s).\n"
+        "- Never output more shots than the script lists.\n"
+    )
 
 
 class VisDescDecompositionResponse(BaseModel):
@@ -207,6 +240,7 @@ class StoryboardArtist:
         characters: List[CharacterInScene],
         user_requirement: Optional[str] = None,
         retry_timeout: int = 150,
+        max_take_seconds: Optional[float] = None,
     ) -> List[ShotBriefDescription]:
 
         class StoryboardResponse(BaseModel):
@@ -220,7 +254,7 @@ class StoryboardArtist:
 
         parser = PydanticOutputParser(pydantic_object=StoryboardResponse)
         messages = [
-            ('system', system_prompt_template_design_storyboard.format(format_instructions=parser.get_format_instructions()) + self._storyboard_skill_suffix()),
+            ('system', system_prompt_template_design_storyboard.format(format_instructions=parser.get_format_instructions()) + long_take_rules(max_take_seconds) + self._storyboard_skill_suffix()),
             ('human', human_prompt_template_design_storyboard.format(script_str=script_str, characters_str=characters_str, user_requirement_str=user_requirement_str)),
         ]
         chain = self.chat_model | parser
@@ -251,7 +285,12 @@ class StoryboardArtist:
 
         messages = [
             ('system', system_prompt_template_decompose_visual_description.format(format_instructions=parser.get_format_instructions()) + self._decomposition_skill_suffix()),
-            ('human', human_prompt_template_decompose_visual_description.format(visual_desc=visual_desc, audio_desc=audio_desc_str, characters_str=characters_str)),
+            ('human', human_prompt_template_decompose_visual_description.format(
+                visual_desc=visual_desc,
+                audio_desc=audio_desc_str,
+                characters_str=characters_str,
+                duration=f"{shot_brief_desc.duration_seconds:g} seconds" if shot_brief_desc.duration_seconds else "pipeline default",
+            )),
         ]
         chain = self.chat_model | parser
 

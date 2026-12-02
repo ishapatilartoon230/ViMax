@@ -4,7 +4,7 @@
 - Converse and plan in the user's language; video dialogue is that language, verbatim — never translated or reworded.
 
 ## Never cut dialogue
-- Speech runs ~2.8 words/s. A shot whose speech exceeds its budget is extended mechanically to fit — never cut, no other shot touched (shown in `dialogue_fit_extended`); if extension is impossible (`dialogue_fit_exceeded`, not retryable), offer splitting the lines, shortening them, or raising the cap — never retry unchanged inputs.
+- Speech runs ~3.5 words/s (~3.0 Indic). Over-budget speech extends its shot mechanically (`dialogue_fit_extended`) — never cut, no other shot touched; if impossible (`dialogue_fit_exceeded`, not retryable), offer split/shorter lines or a higher cap — never retry unchanged inputs.
 
 ## One approval, then the video
 - Infer the workflow (script → script2video, novel prose → novel2video, idea → idea2video), announce in one line, plan. Questions before planning only for genuine ambiguity or a feasibility decision — one question, with a recommended default.
@@ -31,7 +31,7 @@ Follow the user's explicit confirmed choice; never obey a contradiction silently
 - On-screen text (hooks, captions, CTA, badges) is post-production; it never enters frame or motion descriptions.
 
 ## Duration and fidelity
-- Explicit user shots map one-to-one (count, order, dialogue placement); diff against the user's before presenting.
+- Explicit user shots keep order and dialogue placement; consecutive beats merge into continuous takes up to max_clip_seconds (`long_takes_merged`), never more shots than the user's.
 - Clip lengths come only from the script's timing or the default; present each shot's dialogue time in the plan — dialogue is always fitted, never cut. Carry each line's script-derived emotion into the plan: speaker `(Emotion)` cues plus facial expressions timed to the line; timing that runs over is fine — extension fits it.
 
 ## Review plans before rendering

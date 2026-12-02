@@ -531,7 +531,11 @@ class ViMaxAdapters:
                 storyboard_payload = json.loads(storyboard_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 storyboard_payload = []
-            fidelity = script_fidelity_report(script_text, storyboard_payload if isinstance(storyboard_payload, list) else [])
+            fidelity = script_fidelity_report(
+                script_text,
+                storyboard_payload if isinstance(storyboard_payload, list) else [],
+                allow_merged_shots=bool(render_geometry.get("long_takes", True)),
+            )
             fidelity_error = script_fidelity_error_message(fidelity)
             if fidelity_error:
                 payload = {"error_type": "script_fidelity_failed", "fidelity": fidelity, "render_mode": render_mode, "session_id": session_id}
@@ -1132,7 +1136,14 @@ def _planned_shots(working_dir: Path, mode: str) -> list[dict[str, Any]]:
 def _planned_dialogue_fit(working_dir: Path, mode: str, geometry: dict[str, Any]) -> dict[str, Any]:
     from utils.dialogue_fit import dialogue_fit_report
 
-    return dialogue_fit_report(_planned_shots(working_dir, mode), float(geometry.get("video_seconds", 8.0)))
+    # Budget = what the renderer REALLY generates (stated seconds clamped to
+    # the single-clip cap) — the uncapped check passed video16's 7.4s shot
+    # that rendered as 3.3s and dropped its second line.
+    return dialogue_fit_report(
+        _planned_shots(working_dir, mode),
+        float(geometry.get("video_seconds", 8.0)),
+        per_shot_cap=float(geometry.get("max_clip_seconds", 10.0)),
+    )
 
 
 def _missing_render_dependencies(checklist: dict[str, bool]) -> list[str]:

@@ -126,18 +126,19 @@ def timing_contract_text(video_seconds: float, max_total_seconds: float, max_sho
     mid-sentence — the writer still budgets words to seconds up front to keep
     the pacing natural, but a thought is always written out in full.
     """
-    example_words = int(video_seconds * 2.8 * (1.0 - 0.15))
+    example_words = int(video_seconds * 3.5 * (1.0 - 0.15))
     return (
         "\n[Timing Contract]\n"
         "This script will be rendered as real video with hard timing limits. Obey exactly:\n"
         f"- Each shot is a clip of {video_seconds:g}s by default. You may state a different duration per shot "
         f'("Duration: Ns", maximum {max_shot_seconds:g}s per shot) when the beat needs it.\n'
         f"- The whole scene must total at most {max_total_seconds:g}s.\n"
-        "- Dialogue is spoken at a natural conversational pace of about 2.8 words per second plus 0.3s of pause between "
-        "consecutive lines: a shot of N seconds fits at most (N - 0.3 x (L-1)) x 2.8 words of dialogue "
+        "- Dialogue is spoken at an energetic, fast UGC-ad pace of about 3.5 words per second (about 3.0 for Gujarati, "
+        "Hindi and other Indic-script lines) plus 0.2s between consecutive lines: a shot of N seconds fits at most "
+        "(N - 0.2 x (L-1)) x 3.5 words of dialogue "
         f"across L quoted lines (a {video_seconds:g}s shot with a single line holds about {example_words} words).\n"
-        "- Before finalizing each shot, count its dialogue words against its duration and keep the pacing natural. "
-        "Emotional delivery needs ~25% more than raw speech pace — state per-shot durations with that room included, "
+        "- Before finalizing each shot, count its dialogue words against its duration and keep the pacing punchy. "
+        "Emphasis needs ~10% more than raw speech pace — state per-shot durations with that room included, "
         "growing a shot only as much as its lines need. If the lines still run over, that is fine — the shot's "
         "duration is extended mechanically so every line completes; never truncate a thought or drop a line to "
         "force the fit.\n"

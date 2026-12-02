@@ -118,6 +118,15 @@ def resolve_render_geometry(workspace_root: Union[str, Path, None] = None) -> Di
         geometry["chain_grade_reset"] = env_reset in _TRUTHY
     else:
         geometry["chain_grade_reset"] = _as_bool(section.get("chain_grade_reset", True))
+    # long_takes (default true): consecutive script beats ("Shot 1..7") are
+    # merged into continuous takes of up to max_clip_seconds — the Google
+    # Flow pattern (a 20s ad = two continuous ~10s takes). False renders
+    # every script beat as its own clip.
+    env_takes = os.environ.get("VIMAX_LONG_TAKES", "").strip().lower()
+    if env_takes:
+        geometry["long_takes"] = env_takes in _TRUTHY
+    else:
+        geometry["long_takes"] = _as_bool(section.get("long_takes", True))
     geometry["video_seconds"] = clamp_video_seconds(geometry.get("video_seconds"))
     geometry["max_total_video_seconds"] = clamp_max_total_video_seconds(geometry.get("max_total_video_seconds"))
     geometry["max_clip_seconds"] = clamp_max_clip_seconds(geometry.get("max_clip_seconds"))
@@ -198,6 +207,7 @@ def normalize_render_geometry(
     resolved["allow_portrait"] = bool(resolved["allow_portrait"])
     resolved["chain_frames"] = bool(resolved.get("chain_frames", True))
     resolved["chain_grade_reset"] = bool(resolved.get("chain_grade_reset", True))
+    resolved["long_takes"] = _as_bool(resolved.get("long_takes", True))
     resolved["video_seconds"] = clamp_video_seconds(resolved.get("video_seconds"))
     resolved["max_total_video_seconds"] = clamp_max_total_video_seconds(resolved.get("max_total_video_seconds"))
     resolved["max_clip_seconds"] = clamp_max_clip_seconds(resolved.get("max_clip_seconds"))

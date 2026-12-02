@@ -266,7 +266,7 @@ class EmotionAndFullDialogueRuleTests(unittest.TestCase):
         screenwriter = (skills_dir / "screenwriter.md").read_text(encoding="utf-8")
         self.assertIn("Tag each line's script-derived emotion", storyboard)
         self.assertIn("words never shrink", storyboard)
-        self.assertIn("~25% more for emotional delivery", storyboard)
+        self.assertIn("~10% more for emphasis", storyboard)
         self.assertIn("Emotion beats survive decomposition", decomposition)
         self.assertIn("a proud, beaming smile", decomposition)
         self.assertIn("never cut, no other shot touched", agent)

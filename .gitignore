@@ -34,3 +34,6 @@ user_idea/
 
 # Local fix log (date-wise problem/fix notes)
 fixlog/
+
+# Reference videos (Google Flow samples)
+ref_vid/

@@ -16,22 +16,22 @@ import os
 import re
 from typing import Any, Dict, List, Tuple
 
-# Natural conversational delivery, calibrated against real generated ads:
-# a 28-word / 5-line scene rendered comfortably inside 10s by video models
-# (≈2.8 words/s including turn-taking). The older 2.3 w/s estimate rejected
-# such scenes at planning time although the render fits.
-WORDS_PER_SECOND = 2.8
-# Natural beat between consecutive lines (turn-taking).
-SECONDS_BETWEEN_LINES = 0.3
-# Emotional delivery: expressive dialogue runs SLOWER than conversational
-# cruise pace — emphasis, a breath before the line, a short reaction after.
-# The user rule: a shot's time must fit its FULL dialogue WITH the emotion,
-# so planning and the mechanical extension budget against this estimate.
-# Calibration (user-confirmed): a 3.21s line lands right at 4.0s — speech
-# x1.25 with NO flat beat and NO whole-second round-up (0.1s granularity,
-# like the script's own 2.6s/1.2s timings). Overtightening forced 29s videos
-# out of 20s scripts — the ad length is the user experience.
-EMOTION_DELIVERY_FACTOR = 1.25
+# Energetic UGC-ad delivery, calibrated against Google Flow reference renders
+# (2026-12-02): the whole 5-line Bid Whist script spoken inside ONE 10s take,
+# continuous speech with no pause longer than ~0.16s — ≈3.5-4.5 words/s.
+# The old 2.8 w/s "natural conversational" pace planned 22s scripts as 28s
+# and produced the slow, dead-air delivery of video16.
+WORDS_PER_SECOND = 3.5
+# Indic scripts (Gujarati, Devanagari, Bengali, Tamil, Telugu, ...): words
+# carry more syllables than English ones, so the same energy speaks fewer
+# words per second. Applied per line by script detection.
+INDIC_WORDS_PER_SECOND = 3.0
+# Natural beat between consecutive lines (turn-taking). Flow's measured gaps
+# between lines run 0.12-0.29s.
+SECONDS_BETWEEN_LINES = 0.2
+# Emotional delivery room: emphasis and the expression beat around a line.
+# Energetic ads keep this small — Flow lands exclamations at full speed.
+EMOTION_DELIVERY_FACTOR = 1.1
 # Clip-edge tail slack: a budget sitting exactly AT the emotional estimate
 # ends the clip on the line's last syllable — natural pacing variance then
 # cuts it (video2: shots at +0.0s slack were audibly clipped even though the
@@ -56,25 +56,57 @@ class DialogueFitError(ValueError):
     callers can tell a deterministic refusal apart from a transient failure.
     """
 
-_QUOTED_LINE_RE = re.compile(r'"([^"]{2,})"')
+# Straight quotes AND typographic quotes: scripts pasted from Docs/WhatsApp
+# (common for Gujarati/Hindi) use “...”; a straight-quote-only parser saw no
+# dialogue at all, so every timing gate silently passed.
+_QUOTED_LINE_RE = re.compile(r'"([^"]{2,})"|“([^”]{2,})”')
+# Indic Unicode blocks: Devanagari U+0900 through Malayalam/Sinhala U+0DFF
+# (Gujarati is U+0A80-U+0AFF).
+_INDIC_CHAR_RE = re.compile(r"[ऀ-෿]")
+_LETTER_RE = re.compile(r"[^\W\d_]", re.UNICODE)
+
+
+def extract_quoted_lines(text: Any) -> List[str]:
+    """Every quoted span (straight or typographic quotes), stripped."""
+    lines: List[str] = []
+    for straight, curly in _QUOTED_LINE_RE.findall(str(text or "")):
+        line = (straight or curly).strip()
+        if line:
+            lines.append(line)
+    return lines
 
 
 def extract_dialogue_lines(audio_desc: Any) -> List[str]:
-    text = str(audio_desc or "")
-    return [line.strip() for line in _QUOTED_LINE_RE.findall(text) if line.strip()]
+    return extract_quoted_lines(audio_desc)
 
 
-def estimate_speech_seconds(lines: List[str], words_per_second: float = WORDS_PER_SECOND) -> float:
-    """Estimated time to deliver the lines naturally, including pauses."""
+def is_indic_line(line: str) -> bool:
+    """True when most of the line's letters are in an Indic script."""
+    text = str(line or "")
+    indic = len(_INDIC_CHAR_RE.findall(text))
+    letters = len(_LETTER_RE.findall(text)) + indic
+    return indic > 0 and indic * 2 >= letters
+
+
+def line_words_per_second(line: str) -> float:
+    return INDIC_WORDS_PER_SECOND if is_indic_line(line) else WORDS_PER_SECOND
+
+
+def estimate_speech_seconds(lines: List[str], words_per_second: float | None = None) -> float:
+    """Estimated time to deliver the lines at energetic ad pace, including
+    the beats between lines. The rate is chosen per line from its script
+    (English vs Indic) unless ``words_per_second`` forces one rate."""
     if not lines:
         return 0.0
-    words = sum(len(line.split()) for line in lines)
-    speech = words / words_per_second if words_per_second > 0 else 0.0
+    speech = 0.0
+    for line in lines:
+        rate = words_per_second if words_per_second else line_words_per_second(line)
+        speech += len(line.split()) / rate if rate > 0 else 0.0
     pauses = SECONDS_BETWEEN_LINES * (len(lines) - 1)  # natural beat between speakers/lines
     return round(speech + pauses, 2)
 
 
-def emotional_delivery_seconds(lines: List[str], words_per_second: float = WORDS_PER_SECOND) -> float:
+def emotional_delivery_seconds(lines: List[str], words_per_second: float | None = None) -> float:
     """Speech time scaled for emotional delivery: the slower expressive pace
     with emphasis and natural beats folded into the margin. This is what a
     shot must budget for its dialogue to land WITH its emotion; zero when
@@ -85,8 +117,19 @@ def emotional_delivery_seconds(lines: List[str], words_per_second: float = WORDS
     return round(speech * EMOTION_DELIVERY_FACTOR, 1)
 
 
-def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: float = OVERAGE_TOLERANCE) -> Dict[str, Any]:
+def dialogue_fit_for_shot(
+    shot: Any,
+    default_seconds: float,
+    overage_tolerance: float = OVERAGE_TOLERANCE,
+    per_shot_cap: float | None = None,
+) -> Dict[str, Any]:
     """Fit report for one shot (dict or model with audio_desc/duration_seconds).
+
+    The budget is what the renderer will REALLY generate: the stated
+    duration clamped to ``per_shot_cap`` (one generation call never returns a
+    longer clip). Comparing against the stated duration instead was the
+    video16 bug: a 7.4s-stated, two-speaker shot "fit", was rendered as a
+    3.3s clip, and the second speaker's line was silently dropped.
 
     Status bands: ``fits`` when speech lands inside the planning headroom,
     ``tight`` when it runs up to ``overage_tolerance`` × the budget (accepted
@@ -99,7 +142,8 @@ def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: 
     else:
         audio_desc = getattr(shot, "audio_desc", "") or ""
         duration = getattr(shot, "duration_seconds", None)
-    budget = float(duration) if isinstance(duration, (int, float)) and duration > 0 else float(default_seconds)
+    stated = float(duration) if isinstance(duration, (int, float)) and duration > 0 else float(default_seconds)
+    budget = min(stated, float(per_shot_cap)) if per_shot_cap else stated
     lines = extract_dialogue_lines(audio_desc)
     needed = estimate_speech_seconds(lines)
     emotional = emotional_delivery_seconds(lines)
@@ -122,7 +166,9 @@ def dialogue_fit_for_shot(shot: Any, default_seconds: float, overage_tolerance: 
         "words": sum(len(line.split()) for line in lines),
         "estimated_speech_seconds": needed,
         "emotional_seconds": emotional,
+        "stated_seconds": stated,
         "budget_seconds": budget,
+        "capped": budget + 1e-6 < stated,
         "status": status,
         "recommended_seconds": recommended,
     }
@@ -140,8 +186,13 @@ def _needs_extension(fit: Dict[str, Any]) -> bool:
     return bool(fit["lines"]) and fit["budget_seconds"] + 1e-6 < fit.get("emotional_seconds", 0.0) + EMOTION_TAIL_SLACK
 
 
-def dialogue_fit_report(shots: List[Any], default_seconds: float, overage_tolerance: float = OVERAGE_TOLERANCE) -> Dict[str, Any]:
-    per_shot = [dialogue_fit_for_shot(shot, default_seconds, overage_tolerance) for shot in shots]
+def dialogue_fit_report(
+    shots: List[Any],
+    default_seconds: float,
+    overage_tolerance: float = OVERAGE_TOLERANCE,
+    per_shot_cap: float | None = None,
+) -> Dict[str, Any]:
+    per_shot = [dialogue_fit_for_shot(shot, default_seconds, overage_tolerance, per_shot_cap) for shot in shots]
     over = [index for index, fit in enumerate(per_shot) if fit["status"] == "over"]
     tight = [index for index, fit in enumerate(per_shot) if fit["status"] == "tight"]
     extension = [index for index, fit in enumerate(per_shot) if _needs_extension(fit)]
@@ -176,6 +227,11 @@ def dialogue_fit_error_message(report: Dict[str, Any], max_clip_seconds: float |
             )
         else:
             advice = f"Recommended: extend this shot to {recommended}s (or split its lines into separate shots)."
+        if fit.get("capped"):
+            advice = (
+                f"The shot states {fit['stated_seconds']:g}s but one clip can be at most {fit['budget_seconds']:g}s, "
+                "so it would be rendered at the cap and its later lines dropped. " + advice
+            )
         parts.append(
             f"Shot {index}: {fit['words']} words of dialogue ({lines}) need about {fit['estimated_speech_seconds']:g}s "
             f"but the shot is only {fit['budget_seconds']:g}s — the lines cannot complete and will be cut. "
@@ -225,7 +281,7 @@ def rebalance_over_budget_shots(
     split-lines recommendation instead. Returns the applied adjustments;
     donor records carry ``"source": "donor"``.
     """
-    report = dialogue_fit_report(shots, default_seconds)
+    report = dialogue_fit_report(shots, default_seconds, per_shot_cap=per_shot_cap)
     if not report["extension_shots"]:
         return []
 
@@ -276,7 +332,7 @@ def rebalance_over_budget_shots(
         _set_duration_seconds(shots[index], target)
     for index, _from, to in donations:
         _set_duration_seconds(shots[index], to)
-    if not dialogue_fit_report(shots, default_seconds)["all_fit"]:  # safety: undo
+    if not dialogue_fit_report(shots, default_seconds, per_shot_cap=per_shot_cap)["all_fit"]:  # safety: undo
         for index, value in original_values.items():
             if value is None:
                 shot = shots[index]
@@ -322,7 +378,7 @@ def extend_over_budget_shots(
     changed and ``[]`` is returned so the caller's validation raises with the
     split-lines recommendation instead. Returns the applied adjustments.
     """
-    report = dialogue_fit_report(shots, default_seconds)
+    report = dialogue_fit_report(shots, default_seconds, per_shot_cap=per_shot_cap)
     if not report["extension_shots"]:
         return []
     planned: List[Dict[str, Any]] = []
@@ -404,3 +460,143 @@ def extend_storyboard_files(
             except (OSError, json.JSONDecodeError):
                 continue
     return adjustments
+
+
+# --- Long takes -------------------------------------------------------------
+#
+# Google Flow renders a whole 20s ad as two continuous ~10s takes: one camera,
+# no cuts, speech filling the clip. Scripts, however, are written as many short
+# "Shot N" beats (video16: 7 beats of 2-4s), and rendering each beat as its own
+# generation gives 7 chopped clips, re-anchored every 3s, with dead air at
+# every seam. The beats are merged mechanically into continuous takes of up to
+# the single-clip cap — the dialogue of every beat is kept verbatim and in
+# order; only the number of generation calls changes.
+
+# Stated beat seconds a take may compress (action beats play a little faster;
+# dialogue is checked separately and never compressed): 13s of beats -> 10s.
+TAKE_COMPRESSION_TOLERANCE = 1.3
+# A closing take shorter than this folds into the previous take when the
+# combined dialogue still fits; its stated time may compress up to this factor.
+MIN_TAIL_TAKE_SECONDS = 6.0
+TAIL_FOLD_COMPRESSION = 1.6
+
+
+def _stated_seconds(shot: Any, default_seconds: float) -> float:
+    duration = shot.get("duration_seconds") if isinstance(shot, dict) else getattr(shot, "duration_seconds", None)
+    return float(duration) if isinstance(duration, (int, float)) and duration > 0 else float(default_seconds)
+
+
+def _shot_value(shot: Any, name: str, default: Any = None) -> Any:
+    value = shot.get(name, default) if isinstance(shot, dict) else getattr(shot, name, default)
+    return default if value is None else value
+
+
+def plan_long_takes(
+    shots: List[Any],
+    default_seconds: float,
+    take_cap: float,
+    compression: float = TAKE_COMPRESSION_TOLERANCE,
+) -> List[List[int]]:
+    """Group consecutive shots into continuous takes (lists of shot indices).
+
+    Greedy, order-preserving: the next beat joins the current take while the
+    take's stated seconds stay within ``take_cap * compression`` AND its
+    combined dialogue (energetic pace, beats between lines included) still
+    fits inside ``take_cap`` — a merge never creates a take whose lines cannot
+    complete.
+    """
+    groups: List[List[int]] = []
+    current: List[int] = []
+    current_seconds = 0.0
+    current_lines: List[str] = []
+    for index, shot in enumerate(shots):
+        seconds = _stated_seconds(shot, default_seconds)
+        lines = extract_dialogue_lines(_shot_value(shot, "audio_desc", ""))
+        if current:
+            candidate_seconds = current_seconds + seconds
+            candidate_speech = estimate_speech_seconds(current_lines + lines)
+            if candidate_seconds <= take_cap * compression + 1e-6 and candidate_speech <= take_cap + 1e-6:
+                current.append(index)
+                current_seconds = candidate_seconds
+                current_lines.extend(lines)
+                continue
+            groups.append(current)
+        current = [index]
+        current_seconds = seconds
+        current_lines = list(lines)
+    if current:
+        groups.append(current)
+    # A short closing take (an outro beat or two) folds into the previous take
+    # instead of becoming its own generation — the planner's per-beat seconds
+    # often carry slack, and a 5s tail clip re-anchors the chain for nothing
+    # (video16's storyboard: 10s + 10s + 5.8s -> 10s + 10s). Dialogue must still
+    # fit the cap; only stated action time is compressed.
+    if len(groups) >= 2:
+        tail, previous = groups[-1], groups[-2]
+        tail_seconds = sum(_stated_seconds(shots[i], default_seconds) for i in tail)
+        combined = previous + tail
+        combined_seconds = sum(_stated_seconds(shots[i], default_seconds) for i in combined)
+        combined_lines = [line for i in combined for line in extract_dialogue_lines(_shot_value(shots[i], "audio_desc", ""))]
+        if (
+            tail_seconds < MIN_TAIL_TAKE_SECONDS
+            and combined_seconds <= take_cap * TAIL_FOLD_COMPRESSION + 1e-6
+            and estimate_speech_seconds(combined_lines) <= take_cap + 1e-6
+        ):
+            groups[-2:] = [combined]
+    return groups
+
+
+def _merged_take_payload(members: List[Any], default_seconds: float, take_cap: float) -> Dict[str, Any]:
+    stated = [_stated_seconds(shot, default_seconds) for shot in members]
+    total = sum(stated) or float(len(members))
+    take_seconds = round(min(total, take_cap), 1)
+    scale = take_seconds / total
+    beats: List[str] = []
+    cursor = 0.0
+    for number, (shot, seconds) in enumerate(zip(members, stated), start=1):
+        end = cursor + seconds * scale
+        beats.append(f"Beat {number} ({cursor:.1f}-{end:.1f}s): {str(_shot_value(shot, 'visual_desc', '')).strip()}")
+        cursor = end
+    visual = (
+        f"ONE CONTINUOUS TAKE of {take_seconds:g}s — no cuts, the camera keeps rolling and the framing of Beat 1 "
+        "holds for the whole take (shot-size words in later beats describe emphasis, not a cut). The beats flow "
+        "back-to-back with no pauses or dead air between them:\n" + "\n".join(beats)
+    )
+    audio = " ".join(str(_shot_value(shot, "audio_desc", "")).strip() for shot in members if _shot_value(shot, "audio_desc", ""))
+    return {
+        "is_last": bool(_shot_value(members[-1], "is_last", False)),
+        "cam_idx": _shot_value(members[0], "cam_idx", 0),
+        "visual_desc": visual,
+        "audio_desc": audio,
+        "duration_seconds": take_seconds,
+    }
+
+
+def merge_shots_into_takes(
+    shots: List[Any],
+    default_seconds: float,
+    take_cap: float,
+    compression: float = TAKE_COMPRESSION_TOLERANCE,
+) -> Tuple[List[Any], List[List[int]]]:
+    """Merge consecutive shots into continuous takes (see :func:`plan_long_takes`).
+
+    Returns ``(new_shots, groups)``. Shots keep their input type (pydantic
+    models are rebuilt via ``model_validate``); indices are renumbered from 0.
+    A single-member group is the original shot unchanged apart from ``idx``.
+    When nothing merges, the input list is returned as-is.
+    """
+    groups = plan_long_takes(shots, default_seconds, take_cap, compression)
+    if all(len(group) == 1 for group in groups):
+        return shots, groups
+    merged: List[Any] = []
+    for new_idx, group in enumerate(groups):
+        members = [shots[i] for i in group]
+        first = members[0]
+        if len(group) == 1:
+            payload = first.model_dump() if hasattr(first, "model_dump") else dict(first)
+        else:
+            payload = _merged_take_payload(members, default_seconds, take_cap)
+        payload["idx"] = new_idx
+        payload["is_last"] = new_idx == len(groups) - 1
+        merged.append(type(first).model_validate(payload) if hasattr(type(first), "model_validate") else payload)
+    return merged, groups

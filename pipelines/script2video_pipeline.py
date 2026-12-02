@@ -22,7 +22,7 @@ from tools.render_backend import RenderBackend
 from utils.provider_presets import resolve_chat_model_config
 from utils.skills import StageSkills
 from utils.review_config import review_config_from_workspace
-from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, emotional_delivery_seconds, extract_dialogue_lines
+from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, emotional_delivery_seconds, extract_dialogue_lines, merge_shots_into_takes
 from utils.script_fidelity import script_fidelity_error_message, script_fidelity_report
 from utils.visual_consistency import color_drift_report, drift_needs_reset, regrade_saturation_gain, restore_frame_grade
 from utils.image_selection import DEFAULT_IMAGE_CANDIDATES, image_candidate_count_from_config, validate_image_candidate_count
@@ -283,7 +283,7 @@ class Script2VideoPipeline:
         # An LLM never judges this — the user's script is diffed against the plan.
         fidelity_events: List[Dict[str, Any]] = []
         for attempt in range(self.review_max_retries + 1):
-            report = script_fidelity_report(script, storyboard)
+            report = script_fidelity_report(script, storyboard, allow_merged_shots=self._long_takes())
             if report["all_present"]:
                 break
             message = script_fidelity_error_message(report)
@@ -294,10 +294,11 @@ class Script2VideoPipeline:
             storyboard = await bounce(message or "restore missing script content")
         if fidelity_events:
             _emit_render_progress(progress, "review_storyboard_fidelity", "Mechanical script fidelity check", {"stage": "storyboard_fidelity", "events": fidelity_events})
-            final_report = script_fidelity_report(script, storyboard)
+            final_report = script_fidelity_report(script, storyboard, allow_merged_shots=self._long_takes())
             if not final_report["all_present"]:
                 raise ValueError(script_fidelity_error_message(final_report))
 
+        storyboard = self._merge_into_long_takes(storyboard, progress, quiet)
         if self.reviewer is None:
             return storyboard
 
@@ -316,7 +317,43 @@ class Script2VideoPipeline:
             bounce=bounce,
         )
         self._emit_review_events(progress, "storyboard", events)
-        return final
+        return self._merge_into_long_takes(final, progress, quiet)
+
+    def _long_takes(self) -> bool:
+        return bool(self.render_geometry.get("long_takes", True))
+
+    def _merge_into_long_takes(self, storyboard: List[Any], progress, quiet: bool) -> List[Any]:
+        """Merge consecutive script beats into continuous takes (<= max_clip_seconds).
+
+        The Google Flow pattern: a 20s ad is two continuous ~10s takes, not
+        seven re-anchored 3s clips with dead air at every seam (video16). Every
+        line is kept verbatim and in order; a merge never creates a take whose
+        combined dialogue cannot complete inside the clip cap. The merged plan
+        is persisted so resume runs and the render gates read the same takes.
+        """
+        if not self._long_takes() or len(storyboard) < 2:
+            return storyboard
+        merged, groups = merge_shots_into_takes(storyboard, self._video_seconds(), self._max_clip_seconds())
+        if merged is storyboard:
+            return storyboard
+        merged = _normalize_model_list(merged, ShotBriefDescription, "storyboard")
+        storyboard_path = os.path.join(self.working_dir, "storyboard.json")
+        try:
+            with open(storyboard_path, "w", encoding="utf-8") as f:
+                json.dump([shot.model_dump() for shot in merged], f, ensure_ascii=False, indent=4)
+        except OSError as exc:
+            logging.warning("Could not persist long-take storyboard to %s (%s)", storyboard_path, exc)
+        summary = ", ".join(
+            f"take {take}: beats {group[0]}-{group[-1]} ({merged[take].duration_seconds:g}s)" if len(group) > 1 else f"take {take}: beat {group[0]}"
+            for take, group in enumerate(groups)
+        )
+        message = f"Merged {len(storyboard)} script beats into {len(merged)} continuous takes ({summary})"
+        _pipeline_print(quiet, f"🎞️ {message}.")
+        _emit_text_plan_progress(progress, "long_takes_merged", message, {"groups": groups, "beats": len(storyboard), "takes": len(merged)})
+        for shot in merged:
+            if shot.idx not in self.shot_desc_events:
+                self.shot_desc_events[shot.idx] = asyncio.Event()
+        return merged
 
     def _stage_skills(self, stage: str) -> str:
         return self.skills.stage(stage) if self.skills is not None else ""
@@ -407,6 +444,7 @@ class Script2VideoPipeline:
             shots,
             self._video_seconds(),
             overage_tolerance=self._dialogue_overage_tolerance(),
+            per_shot_cap=self._max_clip_seconds(),
         )
 
     def _dialogue_overage_tolerance(self) -> float:
@@ -1475,12 +1513,22 @@ class Script2VideoPipeline:
         The raw segment keeps any parenthetical markers — e.g. "Family member
         (Off-camera, encouraging)" — so off-camera detection sees them.
         """
+        # Each entry ends at the NEXT tag ([Speaker], [Sound Effect], ...), not
+        # at the end of the text line: storyboards write several speakers on
+        # ONE line, and merged long takes join every beat's audio into one
+        # line. The old "[^\n]*" body swallowed every later speaker (video16
+        # shot 0: the off-camera family line never reached the speaker map,
+        # so the prompt carried no attribution at all).
         entries: List[Tuple[str, str]] = []
-        for match in re.finditer(r"\[Speaker\]\s*([^\n:]+):\s*([^\n]*)", str(audio_desc or "")):
+        pattern = r"\[Speaker\]\s*([^:\n\[]+?)\s*:\s*(.*?)(?=\[[A-Za-z][^\]]*\]|$)"
+        for match in re.finditer(pattern, str(audio_desc or ""), re.DOTALL):
             name = match.group(1).strip()
-            quoted = re.search(r'"([^"]{2,})"', match.group(2))
-            line_text = quoted.group(1) if quoted else match.group(2).strip()
-            entries.append((name, line_text))
+            body = match.group(2)
+            quoted = extract_dialogue_lines(body)
+            if quoted:
+                entries.extend((name, line) for line in quoted)
+            elif body.strip():
+                entries.append((name, body.strip()))
         return entries
 
     def _speaker_map_text(self, shot_description: Any, audio_desc: Any) -> str:
@@ -1660,8 +1708,9 @@ class Script2VideoPipeline:
         prompt += (
             f"\nDeliver all spoken dialogue naturally across the clip: every line must be fully completed within the first "
             f"{max(1, round(dialogue_window))} seconds of the clip, leaving a short beat for reaction. "
-            "Speak at a natural, lively conversational pace — expressive and clear but efficient: never dragged out, "
-            "never slowed to fill the clip, and never rushed to the point of blurting."
+            "Deliver it with HIGH ENERGY at a fast, punchy UGC-ad pace — like a real excited person filmed on a phone: "
+            "lines flow back-to-back with only a quick breath between them, exclamations land at full speed, and the "
+            "speech fills the clip with no dead air; clear and natural, never dragged out or slowed to fill time."
         )
         prompt += (
             "\nSpeak every quoted dialogue line exactly as written, in its original language — never translate, "
@@ -1965,6 +2014,7 @@ class Script2VideoPipeline:
                 characters=characters,
                 user_requirement=user_requirement,
                 retry_timeout=150,
+                max_take_seconds=self._max_clip_seconds() if self._long_takes() else None,
             )
             storyboard = _normalize_model_list(storyboard, ShotBriefDescription, "storyboard")
             with open(storyboard_path, 'w', encoding='utf-8') as f:

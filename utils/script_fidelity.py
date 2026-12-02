@@ -10,7 +10,9 @@ another LLM whether it "looks fine":
   only, so a quote-stripped plan fails fidelity (the observed failure: the
   plan "passed" every gate with dialogue its gates could not see);
 - when the script marks explicit shots/scenes (SHOT 1, SCENE 2, …), the plan
-  must contain exactly that many shots.
+  must contain exactly that many shots — or, with long takes enabled, AT MOST
+  that many (consecutive script beats merged into continuous takes; never
+  more shots than the script defines).
 
 A failure carries the exact missing text so the rebuild instruction is
 actionable without interpretation.
@@ -21,13 +23,17 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List
 
-_QUOTED_LINE_RE = re.compile(r'"([^"]{2,})"')
+from utils.dialogue_fit import extract_quoted_lines as _extract_quoted_lines
+
 _SHOT_MARKER_RE = re.compile(r"^\s*(?:[#*\s-]*)(?:SHOT|SCENE)\s*([0-9]+)", re.IGNORECASE | re.MULTILINE)
-_PUNCT_STRIP_RE = re.compile(r"[^\w\sऀ-ॿ]", re.UNICODE)
+# Keep word characters and every Indic block (U+0900-U+0DFF: Devanagari,
+# Gujarati, Bengali, Tamil, ...) — combining vowel signs are not \w.
+_PUNCT_STRIP_RE = re.compile(r"[^\w\sऀ-෿]", re.UNICODE)
 
 
 def extract_quoted_lines(text: str) -> List[str]:
-    return [line.strip() for line in _QUOTED_LINE_RE.findall(str(text or "")) if line.strip()]
+    """Straight and typographic (“...”) quotes — shared with the timing gates."""
+    return _extract_quoted_lines(text)
 
 
 def normalize_line(line: str) -> str:
@@ -76,7 +82,7 @@ def _plan_audio_text(shots: List[Any]) -> str:
     return "\n".join(parts)
 
 
-def script_fidelity_report(script: str, shots: List[Any]) -> Dict[str, Any]:
+def script_fidelity_report(script: str, shots: List[Any], allow_merged_shots: bool = False) -> Dict[str, Any]:
     script_lines = extract_quoted_lines(script)
     plan_blob = _plan_dialogue_text(shots)
     plan_lines = extract_quoted_lines(plan_blob)
@@ -102,7 +108,12 @@ def script_fidelity_report(script: str, shots: List[Any]) -> Dict[str, Any]:
         if normalized not in audio_quoted_normalized:
             unquoted.append(line)
     expected = expected_shot_count(script)
-    shot_count_ok = expected is None or expected == len(shots)
+    if expected is None:
+        shot_count_ok = True
+    elif allow_merged_shots:
+        shot_count_ok = 0 < len(shots) <= expected
+    else:
+        shot_count_ok = expected == len(shots)
     return {
         "script_dialogue_lines": len(script_lines),
         "missing_dialogue": missing,
@@ -110,6 +121,7 @@ def script_fidelity_report(script: str, shots: List[Any]) -> Dict[str, Any]:
         "expected_shots": expected,
         "actual_shots": len(shots),
         "shot_count_ok": shot_count_ok,
+        "allow_merged_shots": allow_merged_shots,
         "all_present": not missing and not unquoted and shot_count_ok,
     }
 
@@ -132,7 +144,12 @@ def script_fidelity_error_message(report: Dict[str, Any]) -> str | None:
             "into the shot's seconds and cut. Re-quote these lines exactly inside the matching shot's audio_desc: "
             f"{quoted}."
         )
-    if not report["shot_count_ok"]:
+    if not report["shot_count_ok"] and report.get("allow_merged_shots"):
+        parts.append(
+            f"The user's script defines {report['expected_shots']} shots but the plan has "
+            f"{report['actual_shots']}. Merge consecutive beats into continuous takes; never add shots."
+        )
+    elif not report["shot_count_ok"]:
         parts.append(
             f"The user's script explicitly defines {report['expected_shots']} shots but the plan has "
             f"{report['actual_shots']}. The shot count must match exactly."

@@ -66,13 +66,14 @@ class EffectiveShotSecondsCapTests(unittest.TestCase):
 
 class DialogueFitSplitTests(unittest.TestCase):
     def test_split_recommendation_when_recommended_exceeds_clip_cap(self):
-        # 4 lines, 36 words -> ~13.76s speech at 2.8 w/s; beyond the 11.5s
+        # 6 lines, 45 words -> ~13.9s speech at 3.5 w/s; beyond the 11.5s
         # tolerance band of a 10s budget and the 10s clip cap -> must split.
         shot = {
             "audio_desc": '[Speaker] A: "I been playing this game for fifty years tonight!"\n'
                           '[Speaker] B (off-camera): "Well, Grandma, you try it on your phone right now!"\n'
                           '[Speaker] A: "Hold up, y\'all got that new Downtown mode on here?"\n'
-                          '[Speaker] B (off-camera): "Yes, ma\'am, and you will love it!"',
+                          '[Speaker] B (off-camera): "Yes, ma\'am, and you will love it!"\n'
+                          '[Speaker] A: "Now this is my kind of game, baby!"',
             "duration_seconds": 10.0,
         }
         report = dialogue_fit_report([shot], 8.0)
@@ -80,6 +81,38 @@ class DialogueFitSplitTests(unittest.TestCase):
         message = dialogue_fit_error_message(report, max_clip_seconds=10.0)
         self.assertIn("split this shot", message)
         self.assertIn("at most 10s", message)
+
+    def test_stated_duration_above_the_clip_cap_is_checked_at_the_cap(self):
+        """video16 regression: a two-speaker shot stated at 7.4s passed the
+        fit check against 7.4s, was rendered as a 3.3s clip (the cap), and
+        its second speaker's line was dropped. The check must use the real
+        clip budget, min(stated, cap)."""
+        shot = {
+            "audio_desc": '[Speaker] Grandma (Proud): "I been playing Bid Whist for fifty years!" '
+                          '[Speaker] Family member (Playful): "Well, Grandma, try it on your phone!"',
+            "duration_seconds": 7.4,
+        }
+        self.assertTrue(dialogue_fit_report([shot], 3.0)["all_fit"])  # the old, uncapped view
+        report = dialogue_fit_report([shot], 3.0, per_shot_cap=3.3)
+        fit = report["per_shot"][0]
+        self.assertEqual(fit["budget_seconds"], 3.3)
+        self.assertTrue(fit["capped"])
+        self.assertFalse(report["all_fit"])
+        message = dialogue_fit_error_message(report, max_clip_seconds=3.3)
+        self.assertIn("states 7.4s", message)
+        self.assertIn("split this shot", message)
+
+    def test_pipeline_gate_uses_the_clip_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp, {"video_seconds": 3, "max_clip_seconds": 3.3})
+            shots = [{
+                "idx": 0,
+                "audio_desc": '[Speaker] Grandma: "I been playing Bid Whist for fifty years!" '
+                              '[Speaker] Family member: "Well, Grandma, try it on your phone!"',
+                "duration_seconds": 7.4,
+            }]
+            with self.assertRaises(ValueError):
+                pipeline._validate_dialogue_fit(shots)
 
     def test_extend_recommendation_when_under_clip_cap(self):
         shot = {"audio_desc": '[Speaker] A: "One two three four five six seven eight nine ten eleven twelve thirteen"', "duration_seconds": 2.0}
@@ -481,12 +514,12 @@ class DialogueWindowTests(unittest.TestCase):
     model is never told to finish lines before they can be spoken."""
 
     def test_tight_shot_window_covers_speech_estimate(self):
-        # 9 words ≈ 3.51s speech in a 3.5s shot: window must exceed the 85% default
+        # 11 words ≈ 3.14s energetic speech in a 3.5s shot: window must exceed the 85% default
         with tempfile.TemporaryDirectory() as tmp:
             pipeline = _pipeline(tmp)
-            window = pipeline._dialogue_completion_window('[Speaker] A: "one two three four five six seven eight nine"', 3.5)
+            window = pipeline._dialogue_completion_window('[Speaker] A: "one two three four five six seven eight nine ten eleven"', 3.5)
         self.assertGreater(window, 3.5 * 0.85)
-        self.assertGreaterEqual(window, 3.21)  # covers the 3.21s speech estimate
+        self.assertGreaterEqual(window, 3.14)  # covers the 3.14s speech estimate
 
     def test_comfortable_shot_keeps_the_85_percent_window(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,7 +535,7 @@ class DialogueWindowTests(unittest.TestCase):
                 {"idx": 1, "audio_desc": ""},
             ]
             budget = pipeline._duration_budget(shots)
-        self.assertEqual(budget["dialogue_needs_seconds"][0], 1.3)  # 3 words: 1.07s speech x1.25 emotional delivery
+        self.assertEqual(budget["dialogue_needs_seconds"][0], 0.9)  # 3 words: 0.86s speech x1.1 emphasis
         self.assertEqual(budget["dialogue_needs_seconds"][1], 0.0)
 
 

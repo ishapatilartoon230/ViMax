@@ -10,13 +10,13 @@
 - A device/app/game screen shot fills `screen_guidance`: minimal generic content, no readable UI text — the real screen is inserted in post. Never invent detailed app/game mechanics.
 
 ## Preserve the user's shot structure exactly
-- When the script explicitly lists shots/beats, produce exactly one storyboard shot per user beat — same order, same dialogue placement. Adding, dropping, merging, or reordering shots is a planning failure, even when the result "flows better".
+- Script shots/beats keep their order and dialogue placement; with long takes, consecutive beats MERGE into continuous takes (one camera, no cuts, up to the clip cap) — never add, drop, or reorder beats, never add filler shots.
 - **Keep the user's words**: when the script is shootable, build `visual_desc` from their sentences verbatim — add only technical fields, never paraphrase.
 - Only scenes/timings given? Derive shots: one action per shot, counts that fit the total.
 - **Every dialogue line survives — off-camera speakers included.** A heard-but-never-seen character keeps their lines in that shot's `audio_desc` verbatim. **Dialogue stays double-quoted in `audio_desc`** — the timing gates parse quoted lines only; unquoted dialogue is invisible to them. Tag each line's script-derived emotion — `[Speaker] Name (Emotion): "line"` — and state the matching expression in `visual_desc`.
 
 ## Timing fits dialogue + emotion; words never shrink
-- Start from the script's durations; grow a shot only as much as its dialogue needs: speech ~2.8 words/s, ~25% more for emotional delivery (beats included), 0.1s granularity. Never pad every shot — the ad's stated total is the user experience.
+- Start from the script's durations; grow a shot only as much as its dialogue needs: energetic speech ~3.5 words/s (~3.0 Indic), ~10% more for emphasis, 0.2s between lines, 0.1s granularity. Never pad every shot — the ad's stated total is the user experience.
 - Never drop, shorten, merge, or split a line to fit a duration — the pipeline also extends shots mechanically (single-clip cap still applies).
 - Keep the shot count within the total cap; merge beats when it wants more.
 
