@@ -44,6 +44,13 @@ class ShotBriefDescription(BaseModel):
         examples=[3.0, 4.0, None],
     )
 
+    # scene change
+    new_scene: bool = Field(
+        default=False,
+        description="True when this shot is NOT a continuation of the previous shot: a different place, a different time or era (memory, flashback, 'years later', 'present day'), or a character shown at a different age. The edit hard-cuts here and the shot opens on its own fresh frame. False when the shot continues in the same place and moment (a new angle or framing of the same scene is still False).",
+        examples=[False, True],
+    )
+
     # sound_effect: Optional[str] = Field(
     #     default=None,
     #     description="The sound effects used in the shot.",

@@ -491,6 +491,35 @@ def _shot_value(shot: Any, name: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
+_SCENE_BREAK_RE = re.compile(
+    r"\b(flash[- ]?back|flash[- ]?forward|present[- ]day|(years?|decades?|months?) (later|earlier|ago|before)|"
+    r"(a|another|one more|nostalgic|distant|fond|childhood) memory|memory (of|from)|transition(s|ing)? to|cuts? to|meanwhile|"
+    r"back in (the )?('?\d{2}|\d{4})s?)\b",
+    re.IGNORECASE,
+)
+
+
+def is_scene_break(shot: Any) -> bool:
+    """Whether a shot starts a new scene (other place / time / character age).
+
+    A scene break is a hard cut: the shot must not be merged into the previous
+    continuous take, and its clip must not start from the previous clip's last
+    frame — chaining across a break makes the video model open on the OLD
+    scene and morph into the new one a couple of seconds late (video21: the
+    present-day grandmother appeared 2s after her cut point).
+
+    The planner's ``new_scene`` flag is authoritative; clear wording in the
+    shot's own description ("flashback", "present day", "a memory from...",
+    "years later") is the mechanical fallback when the flag was not set.
+    """
+    if bool(_shot_value(shot, "new_scene", False)):
+        return True
+    text = str(_shot_value(shot, "visual_desc", ""))
+    if text.lstrip().startswith("ONE CONTINUOUS TAKE"):
+        return False  # a merged take's beats are continuous by construction
+    return bool(_SCENE_BREAK_RE.search(text[:400]))
+
+
 def plan_long_takes(
     shots: List[Any],
     default_seconds: float,
@@ -515,7 +544,9 @@ def plan_long_takes(
         if current:
             candidate_seconds = current_seconds + seconds
             candidate_speech = estimate_speech_seconds(current_lines + lines)
-            if candidate_seconds <= take_cap * compression + 1e-6 and candidate_speech <= take_cap + 1e-6:
+            # A scene break always starts a new take: different places or eras
+            # cannot be one continuous shot.
+            if not is_scene_break(shot) and candidate_seconds <= take_cap * compression + 1e-6 and candidate_speech <= take_cap + 1e-6:
                 current.append(index)
                 current_seconds = candidate_seconds
                 current_lines.extend(lines)
@@ -538,7 +569,8 @@ def plan_long_takes(
         combined_seconds = sum(_stated_seconds(shots[i], default_seconds) for i in combined)
         combined_lines = [line for i in combined for line in extract_dialogue_lines(_shot_value(shots[i], "audio_desc", ""))]
         if (
-            tail_seconds < MIN_TAIL_TAKE_SECONDS
+            not is_scene_break(shots[tail[0]])
+            and tail_seconds < MIN_TAIL_TAKE_SECONDS
             and combined_seconds <= take_cap * TAIL_FOLD_COMPRESSION + 1e-6
             and estimate_speech_seconds(combined_lines) <= take_cap + 1e-6
         ):
@@ -565,6 +597,7 @@ def _merged_take_payload(members: List[Any], default_seconds: float, take_cap: f
     audio = " ".join(str(_shot_value(shot, "audio_desc", "")).strip() for shot in members if _shot_value(shot, "audio_desc", ""))
     return {
         "is_last": bool(_shot_value(members[-1], "is_last", False)),
+        "new_scene": is_scene_break(members[0]),
         "cam_idx": _shot_value(members[0], "cam_idx", 0),
         "visual_desc": visual,
         "audio_desc": audio,
@@ -588,6 +621,7 @@ def merge_shots_into_takes(
     groups = plan_long_takes(shots, default_seconds, take_cap, compression)
     if all(len(group) == 1 for group in groups):
         return shots, groups
+    breaks = [index > 0 and is_scene_break(shots[group[0]]) for index, group in enumerate(groups)]
     merged: List[Any] = []
     for new_idx, group in enumerate(groups):
         members = [shots[i] for i in group]
@@ -598,5 +632,6 @@ def merge_shots_into_takes(
             payload = _merged_take_payload(members, default_seconds, take_cap)
         payload["idx"] = new_idx
         payload["is_last"] = new_idx == len(groups) - 1
+        payload["new_scene"] = bool(breaks[new_idx])
         merged.append(type(first).model_validate(payload) if hasattr(type(first), "model_validate") else payload)
     return merged, groups

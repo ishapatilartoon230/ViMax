@@ -22,7 +22,7 @@ from tools.render_backend import RenderBackend
 from utils.provider_presets import resolve_chat_model_config
 from utils.skills import StageSkills
 from utils.review_config import review_config_from_workspace
-from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, emotional_delivery_seconds, extract_dialogue_lines, merge_shots_into_takes
+from utils.dialogue_fit import DialogueFitError, extend_over_budget_shots, dialogue_fit_error_message, dialogue_fit_report, emotional_delivery_seconds, extract_dialogue_lines, is_scene_break, merge_shots_into_takes
 from utils.script_fidelity import script_fidelity_error_message, script_fidelity_report
 from utils.visual_consistency import color_drift_report, drift_needs_reset, regrade_saturation_gain, restore_frame_grade
 from utils.image_selection import DEFAULT_IMAGE_CANDIDATES, image_candidate_count_from_config, validate_image_candidate_count
@@ -724,7 +724,10 @@ class Script2VideoPipeline:
                 priority_shot_idxs=[],
                 progress=progress,
             )
-            await self._generate_all_shot_videos(shot_descriptions, progress=progress, characters=characters, character_portraits_registry=character_portraits_registry)
+            scene_break_idxs = {shot.idx for position, shot in enumerate(storyboard) if position > 0 and is_scene_break(shot)}
+            if scene_break_idxs:
+                _emit_render_progress(progress, "scene_breaks", f"Scene changes at shot(s) {sorted(scene_break_idxs)}: hard cut with a fresh opening frame", {"shot_idxs": sorted(scene_break_idxs)})
+            await self._generate_all_shot_videos(shot_descriptions, progress=progress, characters=characters, character_portraits_registry=character_portraits_registry, scene_break_idxs=scene_break_idxs)
         else:
             # construct camera tree
             _emit_render_progress(progress, "load_camera_tree", "Loading or constructing camera tree", {"shot_count": len(shot_descriptions)})
@@ -979,8 +982,14 @@ class Script2VideoPipeline:
         progress: Callable[[str, str, Dict[str, Any] | None], None] | None = None,
         characters: Optional[List[CharacterInScene]] = None,
         character_portraits_registry: Optional[Dict[str, Dict[str, Dict[str, str]]]] = None,
+        scene_break_idxs: Optional[set] = None,
     ) -> None:
         """Serial shot chain: clip N+1 starts from clip N's real end frame.
+
+        Exception — scene breaks (``scene_break_idxs``: another place, era or
+        character age): the chain is cut there. That shot gets its own
+        generated keyframe and its clip starts from it, so the new scene is on
+        screen from its first frame instead of morphing in from the old one.
 
         Flow-style: for EVERY shot (camera changes included), the previous
         clip's extracted end frame is copied over the next shot's
@@ -994,8 +1003,30 @@ class Script2VideoPipeline:
         across the chain.
         """
         previous_end_frame_path: Optional[str] = None
+        scene_break_idxs = scene_break_idxs or set()
         for position, shot_description in enumerate(shot_descriptions):
-            if position > 0:
+            if position > 0 and shot_description.idx in scene_break_idxs:
+                previous_end_frame_path = None  # cut the chain: this clip starts from its own keyframe
+                events = self.frame_events.setdefault(shot_description.idx, {})
+                events.setdefault("first_frame", asyncio.Event())
+                print(f"✂️ Shot {shot_description.idx} is a new scene: generating a fresh opening frame (hard cut, no chain).")
+                await self.generate_frame_for_single_shot(
+                    shot_idx=shot_description.idx,
+                    frame_type="first_frame",
+                    first_shot_ff_path_and_text_pair=(
+                        os.path.join(self.working_dir, "shots", f"{shot_descriptions[0].idx}", "first_frame.png"),
+                        "An earlier scene of the same video, for overall visual style ONLY (colour grade, lens, film look). The new frame is a DIFFERENT scene: do not copy this image's setting, people, wardrobe or props unless the frame description asks for them.",
+                    ),
+                    frame_desc=getattr(shot_description, "ff_desc", ""),
+                    visible_characters=[
+                        characters[i] for i in (getattr(shot_description, "ff_vis_char_idxs", None) or [])
+                        if isinstance(i, int) and 0 <= i < len(characters)
+                    ] if characters else [],
+                    character_portraits_registry=character_portraits_registry or {},
+                    progress=progress,
+                    screen_guidance=getattr(shot_description, "screen_guidance", None),
+                )
+            elif position > 0:
                 if previous_end_frame_path is not None:
                     self._chain_first_frame_from_previous_clip(shot_description.idx, previous_end_frame_path)
                 first_frame_path = os.path.join(self.working_dir, "shots", f"{shot_description.idx}", "first_frame.png")

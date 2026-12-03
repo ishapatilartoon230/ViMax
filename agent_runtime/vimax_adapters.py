@@ -23,6 +23,7 @@ from agents.script_enhancer import ScriptEnhancer
 from pipelines.novel2movie_pipeline import Novel2MoviePipeline
 from pipelines.idea2video_pipeline import Idea2VideoPipeline
 from pipelines.script2video_pipeline import Script2VideoPipeline
+from pipelines.ad2video_pipeline import Ad2VideoPipeline, load_ad_config, scan_assets
 from utils.skills import StageSkills
 from utils.review_config import review_config_from_workspace
 from utils.script_fidelity import expected_shot_count, missing_dialogue_lines
@@ -102,6 +103,41 @@ def build_vimax_adapter_specs(workspace_root: str | Path, session_index: Any) ->
                 "session_id": ToolArgumentSchema(str, required=False, default=""),
                 "mode": ToolArgumentSchema(str, required=False, default="foreground"),
                 "force": ToolArgumentSchema(bool, required=False, default=False),
+            },
+        ),
+        ToolSpec(
+            name="vimax_ad_planning",
+            description=(
+                "Plan an AD / MONTAGE video (workflow ad2video) from a timed ad script: scenes that mix footage with on-screen text or captions, narration or voice-over, "
+                "sound effects, music, photo frames (Polaroids), app or game screens, gameplay inserts, transitions, or a logo / call-to-action end card. "
+                "Use this instead of vimax_narrative_planning for such scripts. Pass the user's script verbatim. "
+                "Real assets ARE supported here: pass assets_dir (a folder with the user's logo, button, gameplay recording, screenshots, photos, music or voice files) "
+                "or tell the user to drop files into the returned assets folder; anything not supplied is AI-generated. "
+                "Pass target_audience when the user says who the ad is for (age, community, region, language); when omitted the planner infers it and reports it, so the user can correct it. "
+                "On-screen text is supported: pass the script's text as written, and if the user wants captions say so in user_requirement. "
+                "Writes ad2video/ad_plan.json and returns the scene list, what will be generated, and notes. It renders nothing. "
+                "To revise an existing plan, call again with revision_instruction (script may be omitted)."
+            ),
+            handler=adapter.vimax_ad_planning,
+            schema={
+                "session_id": ToolArgumentSchema(str, required=False, default=""),
+                "script": ToolArgumentSchema(str, required=False, default=""),
+                "user_requirement": ToolArgumentSchema(str, required=False, default=""),
+                "assets_dir": ToolArgumentSchema(str, required=False, default=""),
+                "target_audience": ToolArgumentSchema(str, required=False, default=""),
+                "revision_instruction": ToolArgumentSchema(str, required=False, default=""),
+            },
+        ),
+        ToolSpec(
+            name="vimax_ad_render",
+            description=(
+                "Render the planned ad2video session to its final edited video: generates each scene's media (user assets first, AI otherwise), voice-over, music and sound effects, "
+                "then composites photo frames, panels, captions, transitions and the end card. Requires ad2video/ad_plan.json from vimax_ad_planning. "
+                "Resume-safe: finished media is never regenerated."
+            ),
+            handler=adapter.vimax_ad_render,
+            schema={
+                "session_id": ToolArgumentSchema(str, required=False, default=""),
             },
         ),
         ToolSpec(
@@ -623,6 +659,147 @@ class ViMaxAdapters:
         payload = {"error_type": "dependency_missing", "session_id": session_id}
         _write_render_status(working_dir, status="dependency_missing", payload=payload)
         return ToolResult("vimax_render_video", False, "No render mode matched current session.", payload)
+
+    def _ad_pipeline(self, working_dir: Path, *, for_render: bool) -> Ad2VideoPipeline:
+        dummy = _UnavailableGenerator()
+        return Ad2VideoPipeline(
+            chat_model=_build_chat_model(),
+            image_generator=_build_image_generator() if for_render else dummy,
+            video_generator=_build_video_generator() if for_render else dummy,
+            working_dir=working_dir / "ad2video",
+            render_geometry=resolve_render_geometry(self.workspace_root),
+            ad_config=load_ad_config(self.workspace_root),
+        )
+
+    def _workspace_relative(self, path: str | Path) -> str:
+        resolved = Path(path).resolve()
+        try:
+            return str(resolved.relative_to(self.workspace_root))
+        except ValueError:
+            return str(resolved)
+
+    async def vimax_ad_planning(self, args: dict[str, Any], runtime: ToolRuntimeContext | None = None) -> ToolResult:
+        script = str(args.get("script", "") or "").strip()
+        user_requirement = str(args.get("user_requirement", "") or "").strip()
+        revision = str(args.get("revision_instruction", "") or "").strip()
+        assets_dir = str(args.get("assets_dir", "") or "").strip()
+        target_audience = str(args.get("target_audience", "") or "").strip()
+        session = self._resolve_session(str(args.get("session_id", "") or ""), idea="", script=script, user_requirement=user_requirement, style="")
+        session_id = session["session_id"]
+        working_dir = self.session_index.working_dir(session_id)
+        script_path = working_dir / "ad2video" / "script.txt"
+        if not script and script_path.exists():
+            script = script_path.read_text(encoding="utf-8").strip()
+        if not script:
+            return ToolResult("vimax_ad_planning", False, "Provide the ad `script` (the user's text, verbatim).", {"error_type": "missing_input", "session_id": session_id})
+        try:
+            self.session_index.update_stage(session_id, "ad_planning", "Planning ad scenes")
+            pipeline = self._ad_pipeline(working_dir, for_render=False)
+            imported: list[str] = []
+            if assets_dir:
+                source = Path(assets_dir)
+                source = source if source.is_absolute() else (self.workspace_root / source)
+                if not source.is_dir():
+                    return ToolResult("vimax_ad_planning", False, f"assets_dir is not a folder: {assets_dir}", {"error_type": "invalid_assets_dir", "session_id": session_id})
+                imported = pipeline.import_assets(source)
+            requirement = user_requirement or str(session.get("user_requirement") or "")
+            if revision:
+                requirement = "\n".join(part for part in (requirement, f"Revision requested by the user (apply it, keep everything else): {revision}") if part)
+                if pipeline.plan_path.exists():
+                    requirement += "\nCurrent plan to revise:\n" + pipeline.plan_path.read_text(encoding="utf-8")[:12000]
+            plan = await _run_planning_step("Planning ad scenes", "ad_planning", pipeline.plan(script, requirement, progress=_pipeline_progress(runtime, session_id), target_audience=target_audience), runtime, {"session_id": session_id})
+        except Exception as exc:
+            error_text = _sanitize_error_text(str(_unwrap_retry_error(exc)))
+            self.session_index.update_stage(session_id, "error", f"Ad planning failed: {error_text}")
+            return ToolResult("vimax_ad_planning", False, f"Ad planning failed: {error_text}", {"error_type": "ad_planning_failed", "session_id": session_id})
+
+        source_labels = {"generate_video": "AI video", "none": "drawn"}
+        scene_lines = []
+        for scene in plan.scenes:
+            media = scene.media
+            if media.source == "asset":
+                source = f"your file {media.asset}"
+            elif media.source == "freeze":
+                source = f"freeze of scene {media.from_scene}"
+            elif media.source == "reuse":
+                source = f"same as scene {media.from_scene}"
+            elif media.source == "generate_image":
+                source = "AI image + AI motion" if media.animate else "AI image"
+            else:
+                source = source_labels.get(media.source, media.source)
+            line = f"{scene.id}. {scene.start:g}-{scene.end:g}s [{scene.kind}] {scene.summary} | {source}"
+            text = " / ".join(caption.text for caption in scene.captions)
+            if text:
+                line += f" | text: {text}"
+            if scene.narration:
+                line += f" | voice: {scene.narration}"
+            scene_lines.append(line)
+        payload = {
+            "session_id": session_id,
+            "workflow": "ad2video",
+            "plan_path": self._workspace_relative(pipeline.plan_path),
+            "assets_dir": self._workspace_relative(pipeline.assets_dir),
+            "assets_available": [item["name"] for item in scan_assets(pipeline.assets_dir)],
+            "assets_imported": imported,
+            "product": plan.product,
+            "product_facts": plan.product_facts,
+            "target_audience": plan.target_audience,
+            "target_audience_source": "stated by the user" if target_audience else "inferred from the script (confirm with the user)",
+            "audience_direction": plan.audience_direction,
+            "duration_seconds": plan.duration,
+            "format": f"{plan.width}x{plan.height} @ {plan.fps}fps",
+            "scenes": scene_lines,
+            "will_generate": pipeline.estimate(plan),
+            "notes": plan.notes,
+        }
+        self.session_index.update_stage(session_id, "ad_planned", f"Ad plan ready: {len(plan.scenes)} scenes")
+        return ToolResult("vimax_ad_planning", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
+
+    async def vimax_ad_render(self, args: dict[str, Any], runtime: ToolRuntimeContext | None = None) -> ToolResult:
+        session_id = str(args.get("session_id", "") or "").strip()
+        session = self.session_index.get(session_id) if session_id else self.session_index.active()
+        if session is None:
+            return ToolResult("vimax_ad_render", False, "No active session to render.", {"error_type": "missing_session"})
+        session_id = session["session_id"]
+        working_dir = self.session_index.working_dir(session_id)
+        if not (working_dir / "ad2video" / "ad_plan.json").exists():
+            payload = {"error_type": "dependency_missing", "missing": ["ad2video/ad_plan.json"], "session_id": session_id}
+            return ToolResult("vimax_ad_render", False, "Dependency missing: ad2video/ad_plan.json. Call vimax_ad_planning first.", payload)
+        self.session_index.update_stage(session_id, "rendering", "Rendering ad")
+        _write_render_status(working_dir, status="rendering", payload={"session_id": session_id, "render_started": True, "render_completed": False})
+        usage_tracker().set_active_session(session_id)
+        usage_tracker().begin_render()
+        try:
+            pipeline = self._ad_pipeline(working_dir, for_render=True)
+            if runtime:
+                runtime.emit_progress("Starting ad render", stage="rendering", metadata={"session_id": session_id})
+            final_video = await pipeline.render(progress=_pipeline_progress(runtime, session_id))
+        except Exception as exc:
+            usage_tracker().end_render()
+            unwrapped = _unwrap_retry_error(exc)
+            error_text = _sanitize_error_text(str(unwrapped))
+            self.session_index.update_stage(session_id, "error", f"Ad render failed: {error_text}")
+            payload = {"error_type": "render_failed", "retryable": _is_retryable_render_error(unwrapped), "session_id": session_id, "error": error_text}
+            _write_render_status(working_dir, status="error", payload=payload)
+            if runtime:
+                runtime.emit_progress("Ad render failed; finished media was kept", stage="render_failed", metadata=payload)
+            return ToolResult("vimax_ad_render", False, f"Ad render failed: {error_text}", payload)
+        from utils.ad_compositor import probe_duration
+
+        self.session_index.update_stage(session_id, "rendered", "Final ad rendered")
+        payload = {
+            "session_id": session_id,
+            "render_mode": "ad2video",
+            "render_started": True,
+            "render_completed": True,
+            "final_video_path": self._workspace_relative(final_video),
+            "duration_seconds": round(probe_duration(final_video), 2),
+            "warnings": pipeline.warnings,
+            "missing": [],
+        }
+        self._finalize_render_usage(working_dir, payload, session_id, "ad2video")
+        _write_render_status(working_dir, status="rendered", payload=payload)
+        return ToolResult("vimax_ad_render", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
 
     async def vimax_credit_usage(self, args: dict[str, Any], runtime: ToolRuntimeContext | None = None) -> ToolResult:
         """Report estimated credit usage per model, scoped to a session or global."""

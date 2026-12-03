@@ -55,3 +55,16 @@ render:
   video_resolution: "720p"       # "720p" or "1080p"
   allow_portrait: "false"        # "true" for vertical
 
+
+# Optional. ad2video (ads / montage edits): values shown are the defaults.
+ad:
+  video_resolution: "720p"        # resolution of AI clips shown on screen
+  audio_take_resolution: "360p"   # voice / music takes: only their audio is used
+  min_clip_seconds: 4             # shortest clip requested from the video model
+  words_per_second: 2.6           # narration pace used to size voice-over takes
+  generate_voice: "true"          # AI voice-over when no voice file is supplied
+  generate_music: "true"          # AI music bed when no music file is supplied
+  music_gain: 0.22
+  clip_ambience_gain: 0.30        # natural sound of non-speaking clips under the voice
+  sfx_gain: 0.5
+  concurrency: 3                  # parallel generation requests
