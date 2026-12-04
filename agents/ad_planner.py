@@ -28,7 +28,7 @@ Read the whole script before planning. Work out: what is being advertised, who a
 **FIDELITY RULES**
 1. One plan scene per script scene, same order, same start and end times. Never add, drop, merge or reorder scenes. If the script gives no timings, divide the stated total sensibly by content.
 2. Captions, titles, labels, narration, button text and logo text are copied character for character from the script. Never reword, translate, or invent on-screen text or spoken words.
-3. Every sound effect cue is kept with its absolute time. Map each to the nearest available kind (whoosh, click, pop, ding, swell).
+3. Every sound effect cue is kept with its absolute time. Map each to the nearest available kind: `whoosh` (movement, cards flying, a transition), `tap` (a finger tapping a button on a screen), `click` (a UI or mechanical click), `shutter` (a camera shutter), `paper` (a photo or card landing on a table), `pop` (something popping in, a logo landing), `ding` (a bright confirmation chime), `shimmer` (sparkle, glow, magic, electricity), `swell` (a rising build).
 4. Keep the script's own visual wording in each media prompt and add only what a generator needs to be unambiguous (subject, setting, era, wardrobe, lighting, lens, composition for the frame's aspect ratio).
 5. If the script asks for something the pipeline cannot do exactly, choose the closest achievable treatment and say so in `notes`. Do not silently drop it.
 
@@ -45,6 +45,7 @@ On-screen text is fully supported: it is drawn in post, sharp and exactly as wri
 - `end_card`: logo plus call-to-action button over a soft or blurred background.
 
 **WHERE EACH SCENE'S MEDIA COMES FROM**
+- If a REAL PRODUCT VIDEO is listed below, scenes that show the product's own screen (phone mock-up, app screen, gameplay insert) play a stretch of it: `source: "source_video"` with `source_start` / `source_end` chosen from its timeline to match what the scene describes.
 - If one of the user's supplied assets fits the scene (a logo, a gameplay recording, an app screenshot, a photo), use it: `source: "asset"` and the exact file name. User assets always win over generation.
 - "The last frame of scene N freezes and becomes a photo" -> `source: "freeze"`, `from_scene: N`.
 - The same graphic appearing again unchanged -> `source: "reuse"`. The same graphic with a small change (a different button highlighted) -> `source: "generate_image"` with `from_scene` pointing at the first one, and a prompt that says exactly what differs.
@@ -68,7 +69,7 @@ Translate the script's camera and transition language into `motion_in`, `motion_
 Scenes with no stated transition use `cut`.
 
 **NARRATION**
-Put each narration phrase in the scene where it starts, verbatim, with `narration_at` when the script gives a time. Set `on_camera: true` only when the script shows a character visibly saying that phrase. A phrase that continues over later scenes is written once, in its first scene.
+Put each narration phrase in the scene where it starts, verbatim, with `narration_at` when the script gives a time. Set `on_camera: true` whenever the script shows a character visibly saying that phrase ("talking", "speaking warmly", "says to camera"), even when the phrase then carries on over later scenes; otherwise false. A phrase that continues over later scenes is written once, in its first scene.
 
 **THE PERSISTENT TITLE**
 If the same heading sits at the top across many scenes, put it in `title_text` with `title_start`, set `show_title: false` on scenes where the script does not show it (typically gameplay, close-ups and the end card), and do not repeat it in those scenes' captions.
@@ -118,7 +119,35 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip()
 
 
-def normalize_ad_plan(plan: AdPlan, script: str = "", asset_names: Optional[List[str]] = None) -> AdPlan:
+_SPEAKING = re.compile(r"\b(speak(s|ing)?|talk(s|ing)?|say(s|ing)?|tell(s|ing)?)\b", re.IGNORECASE)
+
+
+_STYLE_OBJECTS = re.compile(r"\b(polaroids?|instant photos?|borders?|frames?|framed|(smart)?phones?|mock-?ups?|devices?|screens?|tablets?|logos?|buttons?|captions?|titles?)\b", re.IGNORECASE)
+
+
+def _look_only(style: str) -> str:
+    """Keep only the look (light, colour, film) of a style line.
+
+    The style is added to every generated picture. A clause that names an
+    object ("Polaroid borders", "phone mock-ups") makes the image model draw
+    that object around every scene, so those clauses are dropped.
+    """
+    clauses = [clause.strip() for clause in re.split(r"[,;]", style or "") if clause.strip()]
+    kept = [clause for clause in clauses if not _STYLE_OBJECTS.search(clause)]
+    return ", ".join(kept)
+
+
+def _shown_speaking(plan: AdPlan, scene: Any) -> bool:
+    """True when a scene's own description shows the narrator character saying its line."""
+    narrator = (plan.narrator or "").strip().lower()
+    if not narrator or scene.kind != "live" or not scene.narration.strip():
+        return False
+    if narrator not in [name.strip().lower() for name in scene.media.characters]:
+        return False
+    return bool(_SPEAKING.search(" ".join([scene.summary or "", scene.media.prompt or "", scene.media.motion or ""])))
+
+
+def normalize_ad_plan(plan: AdPlan, script: str = "", asset_names: Optional[List[str]] = None, source_seconds: float = 0.0) -> AdPlan:
     """Mechanical repairs so a plan is always renderable.
 
     Fixes ordering, gaps/overlaps, dangling scene references and unknown
@@ -160,6 +189,23 @@ def normalize_ad_plan(plan: AdPlan, script: str = "", asset_names: Optional[List
                 media.source = "generate_video" if scene.kind == "live" else "generate_image"
             else:
                 media.asset = resolved
+        if media.source == "source_video":
+            if source_seconds <= 0 or scene.kind == "end_card":
+                notes.append(f"Scene {scene.id}: no product video is available for it; it will be AI-generated instead.")
+                media.source = "generate_video" if scene.kind == "live" else "generate_image"
+            else:
+                scene.kind = "insert"
+                media.source_speed = min(2.0, max(1.0, float(media.source_speed or 1.0)))
+                need = length * media.source_speed
+                if media.source_start is not None:
+                    media.source_start = min(max(0.0, float(media.source_start)), max(0.0, source_seconds - min(need, source_seconds)))
+                    end = float(media.source_end) if media.source_end is not None else media.source_start + need
+                    media.source_end = min(source_seconds, max(end, media.source_start + min(need, source_seconds)))
+                    if media.source_end - media.source_start < need - 0.05:
+                        notes.append(f"Scene {scene.id}: the chosen part of the product video ({media.source_start:g}-{media.source_end:g}s) is shorter than the scene needs; the cut runs on past it.")
+                else:
+                    media.source_end = None
+                media.animate, media.allow_text, media.exact_text = False, False, []
         if media.source in ("freeze", "reuse"):
             target = by_id.get(media.from_scene or -1)
             if target is None or target.id == scene.id or target.media.source == "none":
@@ -186,9 +232,25 @@ def normalize_ad_plan(plan: AdPlan, script: str = "", asset_names: Optional[List
         scene.sfx = [effect for effect in scene.sfx if 0.0 <= effect.at <= plan.duration]
         if scene.narration_at is not None:
             scene.narration_at = min(max(0.0, scene.narration_at), plan.duration)
+        if not scene.on_camera and _shown_speaking(plan, scene):
+            # Seen talking while the narrator's line plays: the lips must be made with the voice, in the same clip.
+            scene.on_camera = True
+            notes.append(f"Scene {scene.id}: {plan.narrator} is shown speaking, so this line is spoken on camera (lip-synced) instead of laid over as voice-over.")
         if scene.narration and script_norm and _norm(scene.narration) not in script_norm:
             notes.append(f"Scene {scene.id}: narration \"{scene.narration}\" is not in the script word for word; check it.")
     plan.scenes = scenes
+    if source_seconds > 0:
+        taken = [scene for scene in scenes if scene.media.source == "source_video"]
+        if taken:
+            notes.append("Real product video used in scene(s) " + ", ".join(
+                f"{scene.id} ({scene.media.source_start:g}-{scene.media.source_end:g}s)" if scene.media.source_start is not None and scene.media.source_end is not None else f"{scene.id} (best moment chosen at render)"
+                for scene in taken) + ".")
+        else:
+            notes.append("The product video is not used in any scene: no scene shows the product's screen in a way the video matches. Say which scene should show it to have it placed there.")
+    look = _look_only(plan.style)
+    if look != (plan.style or "").strip():
+        notes.append("The overall style named objects (frames, devices); they were removed from it so they are not drawn around every scene.")
+        plan.style = look
     plan.grain = min(max(float(plan.grain or 0.0), 0.0), 1.0)
     plan.fps = int(min(max(plan.fps or 30, 12), 60))
     # de-duplicate notes, keep order
@@ -201,10 +263,11 @@ class AdPlanner:
         self.chat_model = chat_model
         self.planner_skills = (planner_skills or "").strip()
 
-    async def plan(self, script: str, user_requirement: str = "", assets: Optional[List[dict[str, Any]]] = None, attempts: int = 3, target_audience: str = "") -> AdPlan:
+    async def plan(self, script: str, user_requirement: str = "", assets: Optional[List[dict[str, Any]]] = None, attempts: int = 3, target_audience: str = "", brand: str = "", source_seconds: float = 0.0) -> AdPlan:
         assets = assets or []
         parser = PydanticOutputParser(pydantic_object=AdPlan)
-        system = AD_PLANNER_SYSTEM_PROMPT.format(assets=describe_assets(assets), format_instructions=parser.get_format_instructions())
+        listing = describe_assets(assets) + (f"\n\n{brand.strip()}" if brand.strip() else "")
+        system = AD_PLANNER_SYSTEM_PROMPT.format(assets=listing, format_instructions=parser.get_format_instructions())
         if self.planner_skills:
             system += f"\n{self.planner_skills}"
         messages = [
@@ -224,7 +287,7 @@ class AdPlanner:
                     raise ValueError("The plan has no scenes.")
                 if target_audience.strip():
                     plan.target_audience = target_audience.strip()  # the user's own words always win
-                return normalize_ad_plan(plan, script, [item["name"] for item in assets])
+                return normalize_ad_plan(plan, script, [item["name"] for item in assets], source_seconds=source_seconds)
             except Exception as exc:  # noqa: BLE001 - retry on any malformed plan
                 last_error = exc
                 logging.warning("AdPlanner attempt %d/%d failed: %s", attempt + 1, attempts, str(exc)[:300])

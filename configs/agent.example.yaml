@@ -63,8 +63,22 @@ ad:
   min_clip_seconds: 4             # shortest clip requested from the video model
   words_per_second: 2.6           # narration pace used to size voice-over takes
   generate_voice: "true"          # AI voice-over when no voice file is supplied
+  voice_engine: "auto"            # auto = speech model (one consistent voice) when the key is a Google key, else video-model takes | tts | video
+  tts_voice: ""                   # prebuilt voice name (e.g. Gacrux, Sulafat, Kore, Charon); empty = picked from the script's voice description
+  voice_max_tempo: 1.25           # most a voice line may be sped up to fit its slot
+  brand_screens: "off"            # store screenshots from brand_url: off = not used | reference = guide the look of generated product screens
+  auto_sfx: "true"                # add a fitting sound to animated entrances the script gave none
   generate_music: "true"          # AI music bed when no music file is supplied
   music_gain: 0.22
   clip_ambience_gain: 0.30        # natural sound of non-speaking clips under the voice
   sfx_gain: 0.5
   concurrency: 3                  # parallel generation requests
+  source_video_max_minutes: 20    # longest product video (YouTube link / video_url) that is downloaded and watched
+  source_video_max_height: 1080   # download quality of that video
+  source_video_fit: "fast_forward" # fast_forward = the whole matching part is sped up to fit the scene | trim = normal speed, only the best moment is kept
+  source_video_max_speed: 3.0     # most the product video may be fast-forwarded; a longer part is trimmed to its liveliest stretch
+
+# Optional. Speech model for ad voice-overs; defaults to the video key and Google endpoint.
+# tts:
+#   model: gemini-2.5-flash-preview-tts
+#   api_key: ''

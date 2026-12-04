@@ -20,6 +20,7 @@ dependencies = [
     "requests>=2.32.4",
     "scenedetect[opencv]>=0.6.7.1",
     "tenacity>=9.1.2",
+    "yt-dlp>=2025.1.15",
 ]
 
 [tool.uv.sources]

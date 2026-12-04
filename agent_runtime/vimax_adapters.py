@@ -23,7 +23,7 @@ from agents.script_enhancer import ScriptEnhancer
 from pipelines.novel2movie_pipeline import Novel2MoviePipeline
 from pipelines.idea2video_pipeline import Idea2VideoPipeline
 from pipelines.script2video_pipeline import Script2VideoPipeline
-from pipelines.ad2video_pipeline import Ad2VideoPipeline, load_ad_config, scan_assets
+from pipelines.ad2video_pipeline import Ad2VideoPipeline, load_ad_config, load_ad_skills, scan_assets
 from utils.skills import StageSkills
 from utils.review_config import review_config_from_workspace
 from utils.script_fidelity import expected_shot_count, missing_dialogue_lines
@@ -31,6 +31,7 @@ from tools.image_generator_nanobanana_google_api import ImageGeneratorNanobanana
 from tools.image_generator_nanobanana_yunwu_api import ImageGeneratorNanobananaYunwuAPI
 from tools.image_generator_openrouter_api import ImageGeneratorOpenRouterAPI
 from tools.reranker_bge_silicon_api import RerankerBgeSiliconapi
+from tools.tts_gemini_google_api import TTSGeminiGoogleAPI
 from tools.video_generator_omni_google_api import VideoGeneratorOmniGoogleAPI
 from tools.video_generator_openrouter_api import VideoGeneratorOpenRouterAPI
 from tools.video_generator_veo_yunwu_api import VideoGeneratorVeoYunwuAPI
@@ -113,6 +114,10 @@ def build_vimax_adapter_specs(workspace_root: str | Path, session_index: Any) ->
                 "Use this instead of vimax_narrative_planning for such scripts. Pass the user's script verbatim. "
                 "Real assets ARE supported here: pass assets_dir (a folder with the user's logo, button, gameplay recording, screenshots, photos, music or voice files) "
                 "or tell the user to drop files into the returned assets folder; anything not supplied is AI-generated. "
+                "Pass brand_url (the product's official website, Google Play or App Store link) to download its real logo, app icon and store screenshots into the assets automatically; "
+                "ask the user for that link when they want the real logo or real app screens and gave no files. "
+                "Pass video_url whenever the user gives a YouTube link (or a video file) of the product or its gameplay: the whole video is downloaded and watched, "
+                "and its best matching moments are cut to each scene's length and played on the phone / app screen in the ad. "
                 "Pass target_audience when the user says who the ad is for (age, community, region, language); when omitted the planner infers it and reports it, so the user can correct it. "
                 "On-screen text is supported: pass the script's text as written, and if the user wants captions say so in user_requirement. "
                 "Writes ad2video/ad_plan.json and returns the scene list, what will be generated, and notes. It renders nothing. "
@@ -124,6 +129,8 @@ def build_vimax_adapter_specs(workspace_root: str | Path, session_index: Any) ->
                 "script": ToolArgumentSchema(str, required=False, default=""),
                 "user_requirement": ToolArgumentSchema(str, required=False, default=""),
                 "assets_dir": ToolArgumentSchema(str, required=False, default=""),
+                "brand_url": ToolArgumentSchema(str, required=False, default=""),
+                "video_url": ToolArgumentSchema(str, required=False, default=""),
                 "target_audience": ToolArgumentSchema(str, required=False, default=""),
                 "revision_instruction": ToolArgumentSchema(str, required=False, default=""),
             },
@@ -669,6 +676,8 @@ class ViMaxAdapters:
             working_dir=working_dir / "ad2video",
             render_geometry=resolve_render_geometry(self.workspace_root),
             ad_config=load_ad_config(self.workspace_root),
+            planner_skills=load_ad_skills(self.workspace_root),
+            tts=_build_tts(self.workspace_root) if for_render else None,
         )
 
     def _workspace_relative(self, path: str | Path) -> str:
@@ -695,6 +704,7 @@ class ViMaxAdapters:
         try:
             self.session_index.update_stage(session_id, "ad_planning", "Planning ad scenes")
             pipeline = self._ad_pipeline(working_dir, for_render=False)
+            brand_error = ""
             imported: list[str] = []
             if assets_dir:
                 source = Path(assets_dir)
@@ -702,7 +712,22 @@ class ViMaxAdapters:
                 if not source.is_dir():
                     return ToolResult("vimax_ad_planning", False, f"assets_dir is not a folder: {assets_dir}", {"error_type": "invalid_assets_dir", "session_id": session_id})
                 imported = pipeline.import_assets(source)
+            brand_url = str(args.get("brand_url", "") or "").strip()
+            if brand_url:
+                try:
+                    record = await pipeline.collect_brand(brand_url, _pipeline_progress(runtime, session_id))
+                    imported += sorted(record.get("files", {}))
+                except Exception as exc:  # noqa: BLE001 - planning continues without the brand kit
+                    brand_error = f"Could not read {brand_url} ({_sanitize_error_text(str(exc))[:160]}); the logo will be drawn from its text unless a logo file is supplied."
             requirement = user_requirement or str(session.get("user_requirement") or "")
+            from utils.source_video import find_video_link, load_record
+
+            video_url = str(args.get("video_url", "") or "").strip() or find_video_link(f"{user_requirement}\n{revision}\n{script}")
+            if video_url:
+                try:
+                    await pipeline.collect_source_video(video_url, _pipeline_progress(runtime, session_id))
+                except Exception as exc:  # noqa: BLE001 - planning continues with generated screens
+                    brand_error = "\n".join(part for part in (brand_error, f"The product video {video_url} could not be used ({_sanitize_error_text(str(exc))[:200]}); product screens will be AI-generated.") if part)
             if revision:
                 requirement = "\n".join(part for part in (requirement, f"Revision requested by the user (apply it, keep everything else): {revision}") if part)
                 if pipeline.plan_path.exists():
@@ -719,6 +744,9 @@ class ViMaxAdapters:
             media = scene.media
             if media.source == "asset":
                 source = f"your file {media.asset}"
+            elif media.source == "source_video":
+                where = f" {media.source_start:g}-{media.source_end:g}s" if media.source_start is not None and media.source_end is not None else " (best moment)"
+                source = f"your product video{where}" + (f" at {media.source_speed:g}x" if media.source_speed > 1.01 else "") + f", shown in a {media.device}"
             elif media.source == "freeze":
                 source = f"freeze of scene {media.from_scene}"
             elif media.source == "reuse":
@@ -741,6 +769,7 @@ class ViMaxAdapters:
             "assets_dir": self._workspace_relative(pipeline.assets_dir),
             "assets_available": [item["name"] for item in scan_assets(pipeline.assets_dir)],
             "assets_imported": imported,
+            "product_video": _product_video_summary(load_record(pipeline.assets_dir)),
             "product": plan.product,
             "product_facts": plan.product_facts,
             "target_audience": plan.target_audience,
@@ -750,7 +779,7 @@ class ViMaxAdapters:
             "format": f"{plan.width}x{plan.height} @ {plan.fps}fps",
             "scenes": scene_lines,
             "will_generate": pipeline.estimate(plan),
-            "notes": plan.notes,
+            "notes": plan.notes + ([brand_error] if brand_error else []),
         }
         self.session_index.update_stage(session_id, "ad_planned", f"Ad plan ready: {len(plan.scenes)} scenes")
         return ToolResult("vimax_ad_planning", True, json.dumps(payload, ensure_ascii=False, indent=2), payload)
@@ -983,6 +1012,19 @@ def _pipeline_progress(runtime: ToolRuntimeContext | None, session_id: str, *, s
     return emit
 
 
+def _product_video_summary(record: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What was found in the user's product video, for the approval message."""
+    if record is None:
+        return None
+    return {
+        "title": record.get("title"),
+        "seconds": record.get("seconds"),
+        "orientation": record.get("orientation"),
+        "watched_by_vision_model": bool(record.get("watched")),
+        "timeline": [f"{item['start']:g}-{item['end']:g}s [{item['kind']}{', clean' if item.get('clean') else ''}] {item.get('shows', '')}".strip() for item in record.get("segments") or []][:40],
+    }
+
+
 def _build_chat_model() -> Any:
     api_key = llm_api_key()
     if not api_key:
@@ -1013,6 +1055,23 @@ def _build_image_generator() -> ImageGeneratorNanobananaGoogleAPI | ImageGenerat
         return ImageGeneratorNanobananaGoogleAPI(api_key=api_key, model=model)
     # Custom google-genai compatible relay (e.g. yunwu.ai) routed through base_url.
     return ImageGeneratorNanobananaYunwuAPI(api_key=api_key, model=model, base_url=base_url)
+
+
+def _build_tts(workspace_root: str | Path = ".") -> TTSGeminiGoogleAPI | None:
+    """Speech model for ad voice-overs. None when the key is not a Google key (the video model then voices the lines)."""
+    section = {}
+    try:
+        import yaml
+
+        section = (yaml.safe_load((Path(workspace_root) / "configs" / "agent.local.yaml").read_text(encoding="utf-8")) or {}).get("tts") or {}
+    except Exception:  # noqa: BLE001 - no local config: fall back to the video settings
+        section = {}
+    base_url = str(section.get("base_url") or os.environ.get("VIMAX_TTS_BASE_URL") or video_base_url())
+    api_key = str(section.get("api_key") or os.environ.get("VIMAX_TTS_API_KEY") or video_api_key())
+    if not api_key or api_provider_from_base_url(base_url) != "google":
+        return None
+    model = str(section.get("model") or os.environ.get("VIMAX_TTS_MODEL") or "gemini-2.5-flash-preview-tts")
+    return TTSGeminiGoogleAPI(api_key=api_key, model=model, base_url=base_url)
 
 
 def _build_video_generator() -> VideoGeneratorOmniGoogleAPI | VideoGeneratorVeoYunwuAPI | VideoGeneratorOpenRouterAPI:

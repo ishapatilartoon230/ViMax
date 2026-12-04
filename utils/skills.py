@@ -3,7 +3,10 @@
 Skills are general craft-rule markdown files in ``<repo>/skills/``. There is
 one file per pipeline stage (``screenwriter``, ``storyboard``,
 ``decomposition``, ``frame_prompts``, ``image_selection``, ``agent``) plus a
-``shared`` file with rules that apply to every stage.
+``shared`` file with rules that apply to every stage. The ``ad_*`` files
+(planning, motion, voice, brand) are the craft rules of the ad2video
+planner; they are loaded without ``shared``, whose rules are written for
+text-free narrative footage.
 
 Skills are deliberately generic: they teach *how* to extract and enforce
 project facts (characters, wardrobe, props, device orientation, product UI,
@@ -47,6 +50,13 @@ STAGES = (
     "clip_contract",
     "orchestrator",
     "agent",
+    "ad_planning",
+    "ad_motion",
+    "ad_voice",
+    "ad_brand",
+    "ad_editing",
+    "ad_lipsync",
+    "ad_source_video",
 )
 
 

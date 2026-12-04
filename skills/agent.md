@@ -7,7 +7,7 @@
 - Speech runs ~3.5 words/s (~3.0 Indic). Over-budget speech extends its shot mechanically (`dialogue_fit_extended`) — never cut, no other shot touched; if impossible (`dialogue_fit_exceeded`, not retryable), offer split/shorter lines or a higher cap — never retry unchanged inputs.
 
 ## One approval, then the video
-- Infer the workflow (script → script2video, novel prose → novel2video, idea → idea2video), announce in one line, plan. Questions before planning only for genuine ambiguity or a feasibility decision — one question, with a recommended default.
+- Infer the workflow (ad/montage script → ad2video, script → script2video, novel → novel2video, idea → idea2video), announce in one line, plan. Questions before planning only for genuine ambiguity or a feasibility decision — one question, with a recommended default.
 - Present ONE compact approval: workflow, shot list + durations, budget (per-shot/total/limit), orchestrator fixes, feasibility notes. The only decision point.
 - Any affirmative → render immediately; close with path, actual duration, one-line summary. Revisions → revise exactly those artifacts, re-present the same message.
 
@@ -18,7 +18,7 @@
 ## Feasibility review before planning
 Raise problems with a proposed fix — never silently plan the impossible:
 1. **Facing physics**: face content during private use is impossible → presenting gesture, rotation (show → turn back), or POV insert.
-2. **Real assets** (footage, screenshots, logos) cannot be ingested → POV inserts or post compositing.
+2. **Real assets** (footage, screenshots, logos): only ad2video uses them, else POV inserts.
 3. **Structure**: counts/durations that cannot fit the beats → corrected shot list honoring the total.
 4. **Duration**: above the cap (default 40s) is impossible → state the maximum, plan within it.
 Follow the user's explicit confirmed choice; never obey a contradiction silently.
@@ -28,7 +28,7 @@ Follow the user's explicit confirmed choice; never obey a contradiction silently
 - Track every two-sided prop: holder, camera-facing side each moment, every turn; facing carries across shots.
 
 ## Generated media is text-free
-- On-screen text (hooks, captions, CTA, badges) is post-production; it never enters frame or motion descriptions.
+- On-screen text (captions, CTA, logo) never enters frame or motion text; ad2video draws it in post.
 
 ## Duration and fidelity
 - Explicit user shots keep order and dialogue placement; consecutive beats merge into continuous takes up to max_clip_seconds (`long_takes_merged`), never more shots than the user's.

@@ -35,8 +35,33 @@ import yaml
 from agents.ad_planner import AdPlanner
 from interfaces.ad_plan import AdPlan, AdScene
 from utils import ad_compositor as compositor
+from utils import ad_qa
+from utils import source_video
+from utils.brand_assets import brand_context, brand_screens, collect_brand_assets
 
 ProgressFn = Optional[Callable[[str, str, Optional[Dict[str, Any]]], None]]
+
+_DEVICE = re.compile(r"\b(smart)?phone|\btablet\b|\bdevice\b|\bmock-?up\b", re.IGNORECASE)
+# A speech model left alone reads flat, like an announcer. The feeling is asked for first, by name.
+VOICE_FEELING = ("You are a real person telling this to people you love, not reading it. Smile while you speak so the smile is heard. "
+                 "Let the feeling in the voice description come through strongly: delight, pride, a little laugh in the voice where it fits, "
+                 "the melody rising and falling, the important word of the line lifted with joy. Never flat, never an announcer.")
+_SCREEN_SHOWN = re.compile(r"\bon (the|her|his|their|its) (phone |smartphone )?screen\b|\bscreen\b[^.]{0,60}\b(show|display|visible)|\b(show|display)(s|ing)?\b[^.]{0,60}\bscreen\b|\b(up|out) (toward|towards|to|at) the (camera|viewer|lens)", re.IGNORECASE)
+_HANDS = "fingers wrapped around its sides and thumb along the edge. It is a normal-sized phone. Each hand has five natural fingers."
+# Showing the phone: the scene says what is on its screen.
+SHOWN_PHONE = ("[Hands] The phone is shown to the camera in one hand, raised beside the shoulder, tilted slightly, never covering the face, "
+               "its screen lit and showing what this scene describes (never blank or black), " + _HANDS)
+# Only holding it (talking, reacting, playing): the screen is hers to look at, not ours.
+HELD_PHONE = ("[Hands] The phone is simply held in one hand, low near the chest or resting toward the table, with its screen turned toward the person holding it. "
+              "The camera sees only the back or thin edge of the phone, never a blank or black screen. It is not raised or presented to the camera, " + _HANDS)
+
+
+def phone_block(text: str) -> str:
+    """How a phone in a live shot is held: shown to the camera only when the scene says what is on its screen."""
+    if not _DEVICE.search(text):
+        return ""
+    return SHOWN_PHONE if _SCREEN_SHOWN.search(text) else HELD_PHONE
+
 
 NO_TEXT = "No text, letters, numbers, captions, subtitles, logos, or watermarks anywhere. Text is added in post-production."
 VOICE_ASSET_HINTS = ("voice", "narration", "voiceover", "vo_", "_vo")
@@ -48,11 +73,20 @@ DEFAULT_AD_CONFIG: Dict[str, Any] = {
     "min_clip_seconds": 4,            # shortest clip requested from the video model
     "words_per_second": 2.6,          # narration pace used to size voice takes
     "generate_voice": True,           # AI voice-over when the user supplied no voice file
+    "voice_engine": "auto",           # auto = speech model when available, else video-model takes | tts | video
+    "tts_voice": "",                  # prebuilt voice name; empty = chosen from the script's voice description
+    "voice_max_tempo": 1.25,          # most a line may be sped up to fit its slot
+    "brand_screens": "off",           # store screenshots: off = not used | reference = guide the look of generated product screens
+    "auto_sfx": True,                 # add a fitting sound to animated entrances the script gave none
     "generate_music": True,           # AI music bed when the user supplied no music file
     "music_gain": 0.22,
     "clip_ambience_gain": 0.30,       # natural sound of non-speaking clips under the voice
     "sfx_gain": 0.5,
     "concurrency": 3,                 # parallel generation requests
+    "source_video_max_minutes": 20,   # longest product video (YouTube link) that is downloaded and watched
+    "source_video_max_height": 1080,  # download quality of that video
+    "source_video_fit": "fast_forward",  # fast_forward = the whole matching part is sped up to fit the scene | trim = normal speed, only the best moment is kept
+    "source_video_max_speed": 3.0,    # most the product video may be fast-forwarded (above this the rest is trimmed)
 }
 
 
@@ -86,6 +120,21 @@ def load_ad_config(workspace_root: str | Path | None) -> Dict[str, Any]:
     return config
 
 
+AD_SKILLS = ("ad_planning", "ad_motion", "ad_editing", "ad_voice", "ad_lipsync", "ad_brand", "ad_source_video")
+
+
+def load_ad_skills(workspace_root: str | Path | None) -> str:
+    """The ad craft skills (skills/ad_*.md) as one block for the planner; '' when the folder is absent."""
+    if workspace_root is None:
+        return ""
+    from utils.skills import load_skill
+
+    parts = [text for text in (load_skill(workspace_root, name) for name in AD_SKILLS) if text]
+    if not parts:
+        return ""
+    return "**CRAFT SKILLS** (apply them wherever the script leaves a choice open; the script itself always wins)\n\n" + "\n\n".join(parts)
+
+
 def scan_assets(assets_dir: str | Path) -> List[Dict[str, Any]]:
     """List the user's supplied files with their media type (and length)."""
     root = Path(assets_dir)
@@ -103,6 +152,68 @@ def scan_assets(assets_dir: str | Path) -> List[Dict[str, Any]]:
             item["seconds"] = compositor.probe_duration(str(path))
         items.append(item)
     return items
+
+
+# Sound for an animated entrance when the script names none: (scene kind or '*', motion_in) -> effect.
+AUTO_SFX = {
+    ("photo", "zoom_out_reveal"): "shutter",
+    ("photo", "slide_left"): "paper", ("photo", "slide_right"): "paper", ("photo", "slide_up"): "paper", ("photo", "slide_down"): "paper",
+    ("end_card", "pop"): "pop",
+    ("*", "slide_left"): "whoosh", ("*", "slide_right"): "whoosh", ("*", "slide_up"): "whoosh", ("*", "slide_down"): "whoosh",
+    ("*", "whip"): "whoosh", ("*", "zoom_through"): "whoosh", ("*", "pop"): "pop",
+}
+# The sound lands when the motion does, not when it starts (a slide settles about 0.25s in).
+AUTO_SFX_LEAD = {"paper": 0.22, "pop": 0.12, "whoosh": 0.0, "shutter": 0.0}
+
+
+def schedule_voice(items: List[Dict[str, Any]], duration: float, max_tempo: float = 1.25, gap: float = 0.06, max_delay: float = 0.3) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Place voice lines so no two are ever heard at once and each stays with its picture.
+
+    A line belongs to the moment it was written for, so its start is held: at
+    most ``max_delay`` late. A line that runs long is sped up (never beyond
+    ``max_tempo``), may borrow that small delay from the next line, and only
+    then is faded out before the next one. Lines marked ``fixed`` are spoken
+    on camera and never move. Returns the placed items and a note for every
+    line that had to be cut.
+    """
+    placed = [dict(item) for item in sorted(items, key=lambda item: float(item.get("at") or 0.0))]
+    notes: List[str] = []
+    max_tempo = min(1.25, max(1.0, float(max_tempo)))
+    floor = 0.0  # earliest moment the next line may start
+    for index, item in enumerate(placed):
+        if item.get("duration") is None:
+            continue  # a finished voice track supplied by the user: left untouched
+        planned = float(item["at"])
+        if not item.get("fixed") and planned < floor:
+            item["at"] = round(floor, 3)
+        start, length = float(item["at"]), float(item["duration"])
+        nxt = next((other for other in placed[index + 1:] if other.get("duration") is not None), None)
+        if nxt is None:
+            limit = duration
+        elif nxt.get("fixed") or item.get("fixed"):
+            limit = float(nxt["at"]) - gap  # an on-camera line starts with its lips: nothing may run into it
+        else:
+            limit = float(nxt["at"]) + max_delay - gap
+        hard_stop = (float(nxt["at"]) - gap) if nxt is not None else duration
+        if item.get("fixed"):
+            # Spoken on camera: cannot be sped up or moved; the next voice-over line waits (within its allowance).
+            if nxt is not None and not nxt.get("fixed"):
+                limit = float(nxt["at"]) + max_delay - gap
+            if start + length > limit:
+                item["duration"] = round(max(0.1, limit - start), 3)
+                item["fade_out"] = 0.15
+        else:
+            comfortable = hard_stop - start
+            if length > comfortable > 0.2:
+                item["tempo"] = round(min(max_tempo, length / comfortable), 4)
+            played = length / float(item.get("tempo") or 1.0)
+            if start + played > limit:
+                room = max(0.1, limit - start)
+                item["duration"] = round(room * float(item.get("tempo") or 1.0), 3)
+                item["fade_out"] = 0.12
+                notes.append(f"The voice line starting at {planned:.1f}s is {played - room:.1f}s too long for its slot even at a fast read, and its ending is cut; shorten the line or give it more time.")
+        floor = float(item["at"]) + float(item["duration"]) / float(item.get("tempo") or 1.0) + gap
+    return placed, notes
 
 
 def _slug(text: str) -> str:
@@ -123,6 +234,7 @@ class Ad2VideoPipeline:
         render_geometry: Optional[Dict[str, Any]] = None,
         ad_config: Optional[Dict[str, Any]] = None,
         planner_skills: str = "",
+        tts: Any = None,
     ) -> None:
         self.chat_model = chat_model
         self.image_generator = image_generator
@@ -131,11 +243,14 @@ class Ad2VideoPipeline:
         self.geometry = dict(render_geometry or {})
         self.config = {**DEFAULT_AD_CONFIG, **(ad_config or {})}
         self.planner_skills = planner_skills
+        self.tts = tts  # optional speech model: synthesize(text, out_path, voice=, style=)
+        self.qa: Dict[str, Any] = {}
         self.assets_dir = self.working_dir / "assets"
         self._semaphore = asyncio.Semaphore(max(1, int(self.config["concurrency"])))
         self._scene_tasks: Dict[int, asyncio.Task] = {}
         self._background_tasks: Dict[str, asyncio.Task] = {}
         self._character_refs: Dict[str, str] = {}
+        self._source_used: List[tuple[float, float]] = []  # stretches of the product video already given to a scene
         self.warnings: List[str] = []
 
     # ------------------------------------------------------------------ plan
@@ -159,13 +274,52 @@ class Ad2VideoPipeline:
                 copied.append(path.name)
         return copied
 
+    async def collect_brand(self, url: str, progress: ProgressFn = None) -> Dict[str, Any]:
+        """Download the product's real logo, screenshots and brand facts into the assets folder."""
+        self._emit(progress, "ad_brand", f"Collecting the logo and screenshots from {url}")
+        record = await asyncio.to_thread(collect_brand_assets, url, self.assets_dir)
+        self._emit(progress, "ad_brand", f"Brand kit: {', '.join(sorted(record['files'])) or 'nothing usable found'}", {"files": sorted(record["files"])})
+        return record
+
+    async def collect_source_video(self, link: str, progress: ProgressFn = None) -> Dict[str, Any]:
+        """Download the user's product video, go through all of it and log what it shows when.
+
+        The clean, lively parts of it are later played on the phone / app
+        screen of the scenes the planner chooses. Returns its record.
+        """
+        self._emit(progress, "ad_source_video", f"Downloading the product video from {link}")
+        record = await asyncio.to_thread(
+            source_video.fetch_source_video, link, self.assets_dir,
+            max_height=int(self.config["source_video_max_height"]), max_minutes=float(self.config["source_video_max_minutes"]),
+        )
+        if record.get("watched") and record.get("profile"):
+            return record  # the same link, already watched
+        self._emit(progress, "ad_source_video", f"Going through the whole video ({record['seconds']:.0f}s): motion, cuts and what is on screen")
+        record, sheets = await asyncio.to_thread(source_video.analyze_source_video, self.assets_dir)
+        try:
+            from agents.source_video_watcher import SourceVideoWatcher
+
+            segments = await SourceVideoWatcher(self.chat_model).watch(sheets, seconds=float(record["seconds"]), step=float(record["frame_step"]), title=str(record.get("title") or ""))
+            segments = source_video.clean_segments(segments, float(record["seconds"]))
+            if segments:
+                record["segments"], record["watched"] = segments, True
+                source_video.save_record(self.assets_dir, record)
+        except Exception as exc:  # noqa: BLE001 - the motion reading alone still finds lively, cut-free moments
+            self._warn(progress, f"The product video could not be watched by the vision model ({str(exc)[:160]}); its moments are chosen by motion only, so check that the right screens are shown.")
+        usable = sum(1 for item in record["segments"] if item.get("clean"))
+        self._emit(progress, "ad_source_video", f"Video logged: {len(record['segments'])} parts, {usable} usable on a phone screen", {"segments": len(record["segments"]), "usable": usable})
+        return record
+
     async def plan(self, script: str, user_requirement: str = "", progress: ProgressFn = None, target_audience: str = "") -> AdPlan:
         self.working_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir.mkdir(parents=True, exist_ok=True)
         (self.working_dir / "script.txt").write_text(script, encoding="utf-8")
         assets = scan_assets(self.assets_dir)
         self._emit(progress, "ad_planning", f"Reading the script and planning scenes ({len(assets)} user assets available)")
-        plan = await AdPlanner(self.chat_model, self.planner_skills).plan(script, user_requirement, assets, target_audience=target_audience)
+        source = source_video.load_record(self.assets_dir)
+        context = "\n\n".join(part for part in (brand_context(self.assets_dir), source_video.source_context(self.assets_dir)) if part)
+        plan = await AdPlanner(self.chat_model, self.planner_skills).plan(
+            script, user_requirement, assets, target_audience=target_audience, brand=context, source_seconds=float(source["seconds"]) if source else 0.0)
         self.save_plan(plan)
         self._emit(progress, "ad_plan_ready", f"Plan ready: {len(plan.scenes)} scenes, {plan.duration:g}s", {"scenes": len(plan.scenes), "duration": plan.duration})
         return plan
@@ -258,6 +412,7 @@ class Ad2VideoPipeline:
             "audio_take_seconds": round(audio_seconds, 1),
             "total_generated_video_seconds": round(video_seconds + audio_seconds, 1),
             "user_assets_used": sorted({scene.media.asset for scene in plan.scenes if scene.media.source == "asset" and scene.media.asset}),
+            "product_video_scenes": [scene.id for scene in plan.scenes if scene.media.source == "source_video"],
         }
 
     # --------------------------------------------------------------- render
@@ -268,6 +423,7 @@ class Ad2VideoPipeline:
         self.warnings = []
         self._scene_tasks.clear()
         self._background_tasks.clear()
+        self._source_used = []
         self._emit(progress, "ad_render_start", f"Rendering ad: {len(plan.scenes)} scenes", {"scenes": len(plan.scenes)})
 
         await self._prepare_character_refs(plan, progress)
@@ -287,6 +443,10 @@ class Ad2VideoPipeline:
             self._emit(progress, stage, message)
 
         await asyncio.to_thread(compositor.compose, edl, str(final_path), progress=compose_progress)
+        self.qa = await asyncio.to_thread(ad_qa.check_ad, str(final_path), edl)
+        (self.working_dir / "qa_report.json").write_text(json.dumps(self.qa, ensure_ascii=False, indent=2), encoding="utf-8")
+        for problem in self.qa.get("problems", []):
+            self._warn(progress, f"Quality check: {problem}")
         self._emit(progress, "ad_render_done", f"Ad rendered: {final_path.name}", {"warnings": self.warnings})
         return str(final_path)
 
@@ -409,10 +569,19 @@ class Ad2VideoPipeline:
         if block:
             parts.append(block)
         if scene.kind == "insert":
+            if str(self.config["brand_screens"]).lower() == "reference" and brand_screens(self.assets_dir):
+                parts.append("[Real product look] The reference screenshots show the real product. Match its table, cards, buttons and colours. Ignore their slogans, banners, device frames and layout; draw only what this scene describes.")
             if plan.product_facts:
                 parts.append(f"[Product: {plan.product}] Stay true to the real product:\n" + "\n".join(f"- {fact}" for fact in plan.product_facts))
-            if scene.background.strip():
+            if media.from_scene is not None:
+                parts.append("[Same graphic] The reference image is this same graphic at an earlier moment. Keep everything exactly as it is there: the device and its frame, its size and position, "
+                             "the background, the layout, colours and every label. Change only what this description says is different.")
+            elif _DEVICE.search(parts[0]):
+                parts.append("[Layout] Front-on and centred, the whole device visible from top edge to bottom edge with an even margin around it. No hands, no surrounding scene.")
+            elif scene.background.strip():
                 parts.append("[Layout] Flat, front-on graphic that fills the whole frame edge to edge. No device, no hands, no surrounding scene.")
+        if scene.kind == "live" and phone_block(parts[0] + " " + media.motion):
+            parts.append(phone_block(parts[0] + " " + media.motion))
         if scene.kind == "photo":
             parts.append("[Framing] Keep the subjects inside the central square of the frame; it will be cropped to a square photo.")
         else:
@@ -441,17 +610,23 @@ class Ad2VideoPipeline:
         block = self._character_block(plan, media.characters)
         if block:
             parts.append(block)
+        if scene.kind == "live" and phone_block(parts[0] + " " + action):
+            parts.append(phone_block(parts[0] + " " + action))
         if scene.kind == "insert" and plan.product_facts:
             parts.append(f"[Product: {plan.product}] Stay true to the real product:\n" + "\n".join(f"- {fact}" for fact in plan.product_facts))
         if scene.on_camera and scene.narration.strip():
             speaker = media.characters[0] if media.characters else (plan.narrator or "The character")
-            parts.append(f'[Dialogue] {speaker} starts speaking immediately, to the camera, and says exactly: "{scene.narration.strip()}"\nSpeak the line exactly as written, in its original language.')
+            parts.append(f'[Dialogue] {speaker} starts speaking immediately, to the camera, and says exactly: "{scene.narration.strip()}"\nSpeak the line exactly as written, in its original language, with real feeling: smiling, eyes bright, the voice warm and lively, never flat.')
             voice = self._voice_description(plan)
             if voice:
                 parts.append(f"[Voice lock] {voice}")
-            parts.append("[Audio] Her voice and quiet room tone only. No music.")
+            parts.append(
+                f"[Lip sync] Only {speaker} speaks. Their face stays clearly visible, mouth unobstructed, and their lips form every word of the line in time with the voice, "
+                "closing when the line ends. Anyone else in the shot listens with their mouth closed. Gestures happen during the words they belong to, never after."
+            )
+            parts.append(f"[Audio] {speaker}'s voice and quiet room tone only. No music.")
         else:
-            parts.append("[No dialogue] Nobody speaks. No narration, no voice-over, no singing. Natural ambient sound of the scene only. No music.")
+            parts.append("[No dialogue] Nobody speaks or mouths words (smiling or laughing is fine). No narration, no voice-over, no singing. Natural ambient sound of the scene only. No music.")
         if media.allow_text and media.exact_text:
             parts.append("[Text] Keep every label exactly as in the reference image, sharp and unchanged for the whole clip: " + ", ".join(f'"{text}"' for text in media.exact_text) + ". Add no other text.")
         elif not media.allow_text:
@@ -505,6 +680,11 @@ class Ad2VideoPipeline:
                     return str(path)
                 self._warn(progress, f"Scene {scene.id}: asset '{media.asset}' is not usable as picture; generating instead.")
                 media.source = "generate_video" if scene.kind == "live" else "generate_image"
+            if media.source == "source_video":
+                clip = await self._source_clip(plan, scene, progress)
+                if clip:
+                    return clip
+                media.source = "generate_image"
             if media.source == "freeze":
                 still = await self._reference_still(plan, media.from_scene, progress, at_end=True)
                 if still:
@@ -518,6 +698,8 @@ class Ad2VideoPipeline:
                 media.source = "generate_image"
 
             references = self._refs_for(media.characters)
+            if scene.kind == "insert" and str(self.config["brand_screens"]).lower() == "reference":
+                references = references + brand_screens(self.assets_dir)
             if media.from_scene is not None:
                 still = await self._reference_still(plan, media.from_scene, progress)
                 if still:
@@ -550,6 +732,46 @@ class Ad2VideoPipeline:
             self._warn(progress, f"Scene {scene.id}: media could not be produced ({exc}).")
             return None
 
+    async def _source_clip(self, plan: AdPlan, scene: AdScene, progress: ProgressFn) -> Optional[str]:
+        """The stretch of the user's product video this scene plays: the liveliest cut-free moment inside the part the plan chose."""
+        record = source_video.load_record(self.assets_dir)
+        if record is None:
+            self._warn(progress, f"Scene {scene.id}: the product video is missing; generating this screen instead.")
+            return None
+        media = scene.media
+        length = scene.end - scene.start + 0.15  # a few frames spare so the clip never runs out before the cut
+        total = float(record["seconds"])
+        if media.source_start is not None:
+            low, high = float(media.source_start), float(media.source_end if media.source_end is not None else media.source_start + length)
+        else:
+            low, high = source_video.auto_range(record, length, self._source_used)
+        # One unbroken shot per scene: the picture stays on the same screen and never jumps.
+        pick = source_video.pick_shot(
+            record.get("profile") or [], total, low, high, length,
+            fast_forward=str(self.config["source_video_fit"]).lower() != "trim",
+            max_speed=min(source_video.MAX_SPEED, max(1.0, float(self.config["source_video_max_speed"]))),
+            used=self._source_used,
+        )
+        start, need, speed = float(pick["start"]), float(pick["seconds"]), float(pick["speed"])
+        self._source_used.append((start, start + need))
+        out = self.working_dir / "scenes" / str(scene.id) / "source_clip.mp4"
+        choice = {**pick, "searched": [round(low, 2), round(high, 2)]}
+        sidecar = out.with_suffix(".json")
+        try:
+            same = out.exists() and json.loads(sidecar.read_text(encoding="utf-8")) == choice
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            pace = f" at {speed:g}x" if abs(speed - 1.0) > 0.01 else ""
+            self._emit(progress, "ad_scene_source", f"Scene {scene.id}: taking {start:g}-{start + need:.1f}s of the product video{pace} (one continuous shot)", {"scene": scene.id, **choice})
+            await asyncio.to_thread(source_video.cut_clip, record, start, need, speed, out, plan.fps)
+            sidecar.write_text(json.dumps(choice), encoding="utf-8")
+        if pick["short"]:
+            self._warn(progress, f"Scene {scene.id}: the product video has no unbroken shot long enough around {low:g}-{high:g}s for this {scene.end - scene.start:g}s scene; its last frame is held at the end. Shorten the scene or choose another part.")
+        elif pick["motion"] < source_video.STILL_LEVEL:
+            self._warn(progress, f"Scene {scene.id}: the chosen part of the product video ({low:g}-{high:g}s) barely moves; pick a livelier part for this scene.")
+        return str(out)
+
     # --------------------------------------------------------- backgrounds
 
     async def _scene_background(self, plan: AdPlan, scene: AdScene, media_by_id: Dict[int, Optional[str]], progress: ProgressFn) -> Optional[Dict[str, Any]]:
@@ -568,7 +790,8 @@ class Ad2VideoPipeline:
             except Exception as exc:  # noqa: BLE001
                 self._warn(progress, f"Scene {scene.id}: background could not be generated ({exc}); using a flat colour.")
                 return {"type": "color", "color": "#8A5A2B"}
-        if lowered.startswith("blur:") or (scene.kind == "end_card" and not spec):
+        framed_video = scene.media.source == "source_video" and scene.media.device != "full"
+        if lowered.startswith("blur:") or (not spec and (scene.kind == "end_card" or framed_video)):
             source_id: Optional[int] = None
             if lowered.startswith("blur:"):
                 match = re.search(r"\d+", spec)
@@ -611,7 +834,10 @@ class Ad2VideoPipeline:
         for scene in lines:
             path = media_by_id.get(scene.id)
             if scene.on_camera and path and compositor.media_type(path) == "video":
-                items.append({"path": path, "at": scene.start, "duration": _word_count(scene.narration) / wps + 1.0, "gain": 1.0, "role": "voice", "fade_out": 0.15})
+                bounds = compositor.speech_bounds(path)
+                spoken_until = bounds[1] if bounds else _word_count(scene.narration) / wps + 1.0
+                # 'fixed': the lips are in the picture, so this line cannot be moved or sped up.
+                items.append({"path": path, "at": scene.start, "duration": round(spoken_until, 3), "gain": 1.0, "role": "voice", "fade_out": 0.15, "fixed": True})
 
         voice_asset = self._audio_asset(VOICE_ASSET_HINTS)
         if voice_asset:
@@ -622,9 +848,21 @@ class Ad2VideoPipeline:
         if not self.config["generate_voice"]:
             return items
 
+        engine = str(self.config["voice_engine"]).lower()
+        if self.tts is not None and engine in ("auto", "tts"):
+            spoken = await self._tts_lines(plan, [scene for scene in lines if not scene.on_camera], line_time, progress)
+            if spoken is not None:
+                return self._fit_voice(items + spoken, plan, progress)
+        elif engine == "tts":
+            self._warn(progress, "voice_engine is 'tts' but no speech model is configured; using video-model voice takes.")
+
         takes = self._voice_takes(plan)
+        # How long each line may take: until the next line starts (or the ad ends).
+        starts = sorted((line_time(scene), scene.id) for scene in lines)
+        budgets = {scene_id: max(0.6, (starts[index + 1][0] if index + 1 < len(starts) else float(plan.duration)) - start - 0.1) for index, (start, scene_id) in enumerate(starts)}
+        pace = max(3.0, float(self.config["words_per_second"]))
         if not takes:
-            return items
+            return self._fit_voice(items, plan, progress)
         self._emit(progress, "ad_voice", f"Generating voice-over ({len(takes)} take(s))")
         voice = self._voice_description(plan) or "Warm, natural, friendly speaking voice."
         narrator_refs = self._refs_for([plan.narrator]) if plan.narrator else []
@@ -634,12 +872,14 @@ class Ad2VideoPipeline:
 
         async def one(index: int, take: List[AdScene]) -> List[Dict[str, Any]]:
             numbered = "\n".join(f'{number}. "{scene.narration.strip()}"' for number, scene in enumerate(take, start=1))
+            limits = " ".join(f"Line {number} takes at most {budgets[scene.id]:.1f} seconds." for number, scene in enumerate(take, start=1))
             prompt = (
                 f"{who} sits in a quiet room and speaks warmly, directly to the camera. One continuous steady close-up shot.\n"
                 f"[Voice lock] {voice}\n"
                 f"{audience_voice}"
                 f"[Dialogue] They say these lines exactly as written, in this order, in their original language, "
                 f"with a clear silent pause of about one second between lines:\n{numbered}\n"
+                f"[Pace] A lively ad read, about {pace:.1f} words per second: no drawn-out words, no pauses inside a line. {limits}\n"
                 "[Audio] Clean, close, dry voice recording only. No music, no background noise, no sound effects, no other voices.\n"
                 f"{NO_TEXT}"
             )
@@ -664,7 +904,67 @@ class Ad2VideoPipeline:
 
         for group in await asyncio.gather(*(one(index, take) for index, take in enumerate(takes))):
             items.extend(group)
-        return items
+        return self._fit_voice(items, plan, progress)
+
+    async def _tts_lines(self, plan: AdPlan, lines: List[AdScene], line_time: Callable[[AdScene], float], progress: ProgressFn) -> Optional[List[Dict[str, Any]]]:
+        """One speech-model recording per line, all in the same voice. None = fall back to video-model takes."""
+        if not lines:
+            return []
+        from tools.tts_gemini_google_api import pick_voice
+
+        description = self._voice_description(plan) or "Warm, natural, friendly speaking voice."
+        voice = str(self.config["tts_voice"]).strip() or pick_voice(description)
+        voiced = sorted((line_time(scene), scene) for scene in plan.scenes if scene.narration.strip())
+        budgets: Dict[int, float] = {}
+        for index, (start, scene) in enumerate(voiced):
+            until = voiced[index + 1][0] if index + 1 < len(voiced) else float(plan.duration)
+            budgets[scene.id] = max(0.5, until - start - 0.1)
+
+        def style_for(scene: AdScene, hurry: bool) -> str:
+            # A speech model left alone reads like an audiobook; an ad line has a slot to hit.
+            pace = ("Quicker this time, still full of feeling: no pauses, not even between sentences" if hurry
+                    else "Keep it moving like lively talk, without long pauses or drawn-out words")
+            return (f"{VOICE_FEELING} Voice: {description}. {pace}. "
+                    f"The whole line takes about {budgets[scene.id]:.1f} seconds at most")
+        self._emit(progress, "ad_voice", f"Recording the voice-over: {len(lines)} line(s), voice '{voice}'")
+
+        async def one(scene: AdScene) -> Optional[Dict[str, Any]]:
+            path = self.working_dir / "voice" / f"line_{scene.id}.wav"
+            if not path.exists():
+                async with self._semaphore:
+                    await self.tts.synthesize(scene.narration.strip(), path, voice=voice, style=style_for(scene, False))
+            bounds = await asyncio.to_thread(compositor.speech_bounds, str(path))
+            if bounds is not None and bounds[1] - bounds[0] > budgets[scene.id]:
+                # Too slow for its slot: one faster read, kept only if it really is shorter.
+                retry = path.with_name(f"line_{scene.id}_fast.wav")
+                try:
+                    if not retry.exists():
+                        async with self._semaphore:
+                            await self.tts.synthesize(scene.narration.strip(), retry, voice=voice, style=style_for(scene, True))
+                    faster = await asyncio.to_thread(compositor.speech_bounds, str(retry))
+                except Exception:  # noqa: BLE001 - the first read is still usable
+                    faster = None
+                if faster is not None and faster[1] - faster[0] < bounds[1] - bounds[0]:
+                    path, bounds = retry, faster
+            if bounds is None:
+                return None
+            return {"path": str(path), "at": round(line_time(scene), 3), "trim_start": round(bounds[0], 3), "duration": round(bounds[1] - bounds[0], 3), "gain": 1.0, "role": "voice", "fade_in": 0.02, "fade_out": 0.05}
+
+        try:
+            placed = await asyncio.gather(*(one(scene) for scene in lines))
+        except Exception as exc:  # noqa: BLE001 - the video model can still speak the lines
+            self._warn(progress, f"The speech model could not record the voice-over ({str(exc)[:160]}); using video-model voice takes instead.")
+            return None
+        silent = [scene.id for scene, item in zip(lines, placed) if item is None]
+        if silent:
+            self._warn(progress, f"Voice-over for scene(s) {silent} came back silent; captions still carry those lines.")
+        return [item for item in placed if item is not None]
+
+    def _fit_voice(self, items: List[Dict[str, Any]], plan: AdPlan, progress: ProgressFn) -> List[Dict[str, Any]]:
+        fitted, notes = schedule_voice(items, float(plan.duration), float(self.config["voice_max_tempo"]))
+        for note in notes:
+            self._warn(progress, note)
+        return fitted
 
     async def _music_audio(self, plan: AdPlan, progress: ProgressFn) -> List[Dict[str, Any]]:
         end = float(plan.music_end) if plan.music_end else float(plan.duration)
@@ -716,6 +1016,8 @@ class Ad2VideoPipeline:
             }
             if scene.kind == "photo" and scene.frame is not None:
                 entry["frame"] = {"style": scene.frame.style, "label": scene.frame.label, "tilt": scene.frame.tilt}
+            if scene.media.source == "source_video" and scene.media.device != "full" and entry["background"] is not None:
+                entry["frame"] = {"style": scene.media.device}
             if scene.kind == "end_card":
                 entry["logo"] = {"path": logo_asset, "text": scene.logo_text}
                 entry["cta"] = {"path": cta_asset, "text": scene.cta_text}
@@ -728,8 +1030,13 @@ class Ad2VideoPipeline:
             scenes.append(entry)
             for effect in scene.sfx:
                 sfx.append({"kind": effect.kind, "at": effect.at, "gain": float(self.config["sfx_gain"])})
+            if self.config["auto_sfx"]:
+                # A card that slides, pops or lands without a sound feels unfinished.
+                kind = AUTO_SFX.get((scene.kind, scene.motion_in)) or AUTO_SFX.get(("*", scene.motion_in))
+                if kind and not any(abs(effect.at - scene.start) <= 0.3 for other in plan.scenes for effect in other.sfx):
+                    sfx.append({"kind": kind, "at": round(scene.start + AUTO_SFX_LEAD.get(kind, 0.0), 3), "gain": float(self.config["sfx_gain"]) * 0.7})
             # natural sound of a non-speaking clip, low under the voice
-            if path and compositor.media_type(path) == "video" and scene.media.source != "reuse" and (path, scene.start) not in voiced:
+            if path and compositor.media_type(path) == "video" and scene.media.source not in ("reuse", "source_video") and (path, scene.start) not in voiced:
                 audio.append({"path": path, "at": scene.start, "duration": scene.end - scene.start, "gain": float(self.config["clip_ambience_gain"]), "role": "clip", "fade_in": 0.04, "fade_out": 0.08})
         title_end = next((scene.start for scene in plan.scenes if scene.kind == "end_card"), plan.duration)
         return {

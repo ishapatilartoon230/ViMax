@@ -12,11 +12,11 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
 
 SceneKind = Literal["live", "photo", "insert", "end_card"]
-MediaSourceKind = Literal["generate_video", "generate_image", "freeze", "reuse", "asset", "none"]
+MediaSourceKind = Literal["generate_video", "generate_image", "freeze", "reuse", "asset", "source_video", "none"]
 MotionIn = Literal["cut", "fade", "zoom_out_reveal", "slide_left", "slide_right", "slide_up", "slide_down", "whip", "pop", "zoom_through", "flash"]
 MotionOut = Literal["cut", "fade", "spin_out", "whip", "slide_left", "slide_right", "zoom_in", "flash"]
 CameraMove = Literal["none", "push_in", "push_in_fast", "pull_out"]
-SfxKind = Literal["whoosh", "click", "pop", "ding", "swell"]
+SfxKind = Literal["whoosh", "click", "pop", "ding", "swell", "shutter", "paper", "shimmer", "tap"]
 
 
 class AdCharacter(BaseModel):
@@ -47,6 +47,7 @@ class AdMedia(BaseModel):
         "'freeze' = a frozen frame of another scene (set from_scene). "
         "'reuse' = the same media as another scene (set from_scene). "
         "'asset' = a file the user supplied (set asset). "
+        "'source_video' = a stretch of the user's real product video (only when a REAL PRODUCT VIDEO is listed; set source_start / source_end). "
         "'none' = no media (end card over a plain background)."
     ))
     prompt: str = Field(default="", description="For generated media: a complete, self-contained visual description (subject, setting, era, wardrobe, lighting, lens). Keep the script's own wording and details.")
@@ -57,6 +58,10 @@ class AdMedia(BaseModel):
     exact_text: List[str] = Field(default_factory=list, description="Every word or label that must appear in the generated image, spelled exactly (e.g. 'YOUR BID', 'UPTOWN', 'DOWNTOWN', 'NO TRUMP').")
     animate: bool = Field(default=False, description="For generate_image: also animate the still into a clip (cards popping, glow). Leave false for flat UI panels; they are animated in post and their text stays sharp.")
     characters: List[str] = Field(default_factory=list, description="Names of AdCharacters visible in this scene.")
+    source_start: Optional[float] = Field(default=None, description="For source_video: second of the product video where the matching stretch starts, from its timeline.")
+    source_end: Optional[float] = Field(default=None, description="For source_video: second where that stretch ends. The best moment of the scene's length is cut from inside start-end.")
+    source_speed: float = Field(default=1.0, description="For source_video: playback speed, 1.0 (normal) to 2.0, so an action longer than the scene still finishes inside it.")
+    device: Literal["phone", "panel", "full"] = Field(default="phone", description="For source_video: 'phone' = played inside a phone drawn in post; 'panel' = a rounded card; 'full' = fills the frame.")
 
 
 class AdFrame(BaseModel):
@@ -117,7 +122,7 @@ class AdPlan(BaseModel):
     height: int = 1920
     fps: int = 30
     duration: float = Field(description="Total length in seconds.")
-    style: str = Field(default="", description="Overall look for all generated media (era, lighting, film stock, mood), from the script.")
+    style: str = Field(default="", description="Overall look for all generated media: light, colour, lens, film stock and mood only. It is added to every picture, so never name an object, frame or device here (no Polaroid borders, phone mock-ups, screens, logos): those belong in the one scene that shows them.")
     voice: str = Field(default="", description="Narrator voice description from the script.")
     narrator: Optional[str] = Field(default=None, description="Name of the AdCharacter who narrates, if the narrator is one of the characters.")
     music: str = Field(default="", description="Music description from the script.")
